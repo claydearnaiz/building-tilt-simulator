@@ -334,11 +334,13 @@ export default function App() {
             
             <TextInput
               style={styles.ipInput}
-              placeholder="e.g. 192.168.1.50"
+              placeholder="e.g. 192.168.1.50 or localhost"
               placeholderTextColor="#94a3b8"
               value={serverIP}
               onChangeText={setServerIP}
-              keyboardType="numeric"
+              keyboardType="default"
+              autoCapitalize="none"
+              autoCorrect={false}
               autoFocus={true}
             />
             
@@ -371,6 +373,16 @@ export default function App() {
             <Text style={styles.modalHint}>
               💡 Run "hostname -I" on your Pi to find the IP
             </Text>
+            
+            <Pressable
+              style={styles.quickConnectButton}
+              onPress={() => {
+                setServerIP('192.168.1.6');
+                connectToServer('192.168.1.6');
+              }}
+            >
+              <Text style={styles.quickConnectText}>⚡ Quick Connect: 192.168.1.6</Text>
+            </Pressable>
           </View>
         </View>
       </Modal>
@@ -704,6 +716,21 @@ const styles = StyleSheet.create({
     color: '#94a3b8',
     textAlign: 'center',
     marginTop: 16,
+  },
+  quickConnectButton: {
+    marginTop: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    backgroundColor: '#dbeafe',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#3b82f6',
+  },
+  quickConnectText: {
+    color: '#1d4ed8',
+    fontWeight: '600',
+    fontSize: 14,
+    textAlign: 'center',
   },
   connectButtonText: {
     fontSize: 12,

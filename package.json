@@ -9,6 +9,7 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "server": "node server.js",
+    "server:win": "node server-windows.js",
     "tunnel": "expo start --tunnel"
   },
   "keywords": [
@@ -33,6 +34,6 @@
     "react-native": "0.81.5",
     "react-native-web": "^0.21.0",
     "serialport": "^12.0.0",
-    "ws": "^8.18.0"
+    "ws": "^8.18.3"
   }
 }
