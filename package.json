@@ -1,18 +1,38 @@
 {
   "name": "building-tilt",
   "version": "1.0.0",
+  "description": "Real-time building tilt monitoring system using MPU6050 sensors, Arduino, Raspberry Pi, and React Native",
   "main": "index.js",
   "scripts": {
     "start": "expo start",
     "android": "expo start --android",
     "ios": "expo start --ios",
-    "web": "expo start --web"
+    "web": "expo start --web",
+    "server": "node server.js",
+    "tunnel": "expo start --tunnel"
   },
+  "keywords": [
+    "building-monitoring",
+    "tilt-sensor",
+    "mpu6050",
+    "arduino",
+    "raspberry-pi",
+    "react-native",
+    "expo",
+    "iot",
+    "structural-monitoring"
+  ],
+  "author": "",
+  "license": "MIT",
   "dependencies": {
-    "expo": "~54.0.25",
-    "expo-status-bar": "~3.0.8",
+    "@expo/ngrok": "^4.1.3",
+    "expo": "~54.0.27",
+    "expo-status-bar": "~3.0.9",
     "react": "19.1.0",
-    "react-native": "0.81.5"
-  },
-  "private": true
+    "react-dom": "19.1.0",
+    "react-native": "0.81.5",
+    "react-native-web": "^0.21.0",
+    "serialport": "^12.0.0",
+    "ws": "^8.18.0"
+  }
 }
