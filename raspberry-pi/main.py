@@ -3,6 +3,7 @@
 Building Tilt Monitor - Raspberry Pi Firebase Server
 
 Reads sensor data from Arduino via USB serial and pushes to Firebase Realtime Database.
+Also stores historical data for charting.
 
 Data Flow:
     6x MPU6050 -> Arduino -> Serial USB -> Raspberry Pi (Python) -> Firebase -> React App
@@ -20,6 +21,7 @@ import time
 import signal
 from datetime import datetime
 from pathlib import Path
+from collections import deque
 
 # Fix Windows console encoding
 if sys.platform == 'win32':
@@ -44,14 +46,39 @@ from config import (
     HEALTH_CHECK_INTERVAL
 )
 
+# History settings
+HISTORY_MAX_POINTS = 50  # Keep last 50 readings per room
+HISTORY_SAVE_INTERVAL = 5  # Save to history every N updates (0.5 seconds at 10Hz)
+
 
 class BuildingTiltMonitor:
     def __init__(self):
         self.serial_port = None
         self.sensors_ref = None
+        self.history_ref = None
+        self.alerts_ref = None
         self.update_count = 0
         self.last_update_time = time.time()
         self.running = True
+        
+        # History buffer for each room
+        self.history_buffer = {
+            'room-1': deque(maxlen=HISTORY_MAX_POINTS),
+            'room-2': deque(maxlen=HISTORY_MAX_POINTS),
+            'room-3': deque(maxlen=HISTORY_MAX_POINTS),
+            'room-4': deque(maxlen=HISTORY_MAX_POINTS),
+            'room-5': deque(maxlen=HISTORY_MAX_POINTS),
+            'room-6': deque(maxlen=HISTORY_MAX_POINTS),
+        }
+        
+        # Alert thresholds (can be updated from Firebase)
+        self.thresholds = {
+            'warning': 8.0,
+            'critical': 18.0
+        }
+        
+        # Track last alert state to avoid duplicate alerts
+        self.last_alert_state = {}
         
         # Setup signal handlers for graceful shutdown
         signal.signal(signal.SIGINT, self._signal_handler)
@@ -74,6 +101,7 @@ class BuildingTiltMonitor:
         print(f"Serial Port: {SERIAL_PORT}")
         print(f"Baud Rate: {BAUD_RATE}")
         print(f"Firebase DB: {DATABASE_URL}")
+        print(f"History Points: {HISTORY_MAX_POINTS}")
         print()
     
     def init_firebase(self):
@@ -96,6 +124,17 @@ class BuildingTiltMonitor:
                 'databaseURL': DATABASE_URL
             })
             self.sensors_ref = db.reference('sensors')
+            self.history_ref = db.reference('history')
+            self.alerts_ref = db.reference('alerts')
+            
+            # Initialize thresholds in Firebase if not exists
+            thresholds_ref = db.reference('settings/thresholds')
+            existing = thresholds_ref.get()
+            if not existing:
+                thresholds_ref.set(self.thresholds)
+            else:
+                self.thresholds = existing
+            
             print("[OK] Firebase initialized successfully")
         except Exception as e:
             print(f"[ERROR] Firebase initialization failed: {e}")
@@ -103,13 +142,7 @@ class BuildingTiltMonitor:
     
     def find_arduino_port(self):
         """Auto-detect Arduino port."""
-        # Common port patterns
-        patterns = [
-            '/dev/ttyUSB',   # Most USB-to-serial adapters
-            '/dev/ttyACM',   # Arduino Uno, Mega
-            'COM',           # Windows
-        ]
-        
+        patterns = ['/dev/ttyUSB', '/dev/ttyACM', 'COM']
         ports = serial.tools.list_ports.comports()
         
         for port in ports:
@@ -117,7 +150,6 @@ class BuildingTiltMonitor:
                 if pattern in port.device:
                     print(f"   Found: {port.device} - {port.description}")
                     return port.device
-        
         return None
     
     def connect_serial(self):
@@ -135,7 +167,6 @@ class BuildingTiltMonitor:
             
         except serial.SerialException:
             print(f"[WARN] Port {SERIAL_PORT} not found, auto-detecting...")
-            
             detected_port = self.find_arduino_port()
             
             if not detected_port:
@@ -160,21 +191,82 @@ class BuildingTiltMonitor:
                 print(f"[ERROR] Failed to connect: {e}")
                 return False
     
+    def check_alerts(self, data):
+        """Check sensor data against thresholds and create alerts."""
+        current_time = datetime.now().isoformat()
+        
+        for room_id, values in data.items():
+            severity = max(abs(values.get('x', 0)), abs(values.get('y', 0)))
+            
+            # Determine alert level
+            if severity >= self.thresholds['critical']:
+                level = 'critical'
+            elif severity >= self.thresholds['warning']:
+                level = 'warning'
+            else:
+                level = 'stable'
+            
+            # Check if alert state changed
+            last_level = self.last_alert_state.get(room_id, 'stable')
+            
+            if level != last_level and level != 'stable':
+                # New alert! Push to Firebase
+                alert = {
+                    'room': room_id,
+                    'level': level,
+                    'severity': round(severity, 1),
+                    'x': values.get('x', 0),
+                    'y': values.get('y', 0),
+                    'timestamp': current_time
+                }
+                self.alerts_ref.push(alert)
+                print(f"[ALERT] {room_id}: {level.upper()} - {severity:.1f} degrees")
+            
+            self.last_alert_state[room_id] = level
+    
+    def save_history(self, data):
+        """Save current readings to history."""
+        current_time = datetime.now().strftime("%H:%M:%S")
+        
+        history_data = {}
+        for room_id, values in data.items():
+            if room_id in self.history_buffer:
+                # Add to local buffer
+                point = {
+                    't': current_time,
+                    'x': round(values.get('x', 0), 1),
+                    'y': round(values.get('y', 0), 1)
+                }
+                self.history_buffer[room_id].append(point)
+                
+                # Convert deque to list for Firebase
+                history_data[room_id] = list(self.history_buffer[room_id])
+        
+        # Update Firebase with full history
+        self.history_ref.set(history_data)
+    
     def process_line(self, line: str):
         """Process a line of data from Arduino."""
         line = line.strip()
         
         if not line or not line.startswith('{'):
-            return  # Skip non-JSON lines (startup messages, etc.)
+            return
         
         try:
             data = json.loads(line)
             
-            # Push to Firebase
+            # Push current readings to Firebase
             self.sensors_ref.set(data)
+            
+            # Check for alerts
+            self.check_alerts(data)
             
             self.update_count += 1
             self.last_update_time = time.time()
+            
+            # Save history periodically
+            if self.update_count % HISTORY_SAVE_INTERVAL == 0:
+                self.save_history(data)
             
             # Log every N updates
             if self.update_count % UPDATE_LOG_INTERVAL == 0:
@@ -182,18 +274,15 @@ class BuildingTiltMonitor:
                 print(f"[FIREBASE] [{timestamp}] Updated ({self.update_count} total)")
                 
         except json.JSONDecodeError:
-            pass  # Skip invalid JSON
+            pass
         except Exception as e:
             print(f"[WARN] Error pushing to Firebase: {e}")
     
     def run(self):
         """Main loop - read serial data and push to Firebase."""
         self._print_banner()
-        
-        # Initialize Firebase
         self.init_firebase()
         
-        # Connect to Arduino
         if not self.connect_serial():
             print(f"[RETRY] Retrying in {RECONNECT_DELAY} seconds...")
             time.sleep(RECONNECT_DELAY)
@@ -202,6 +291,7 @@ class BuildingTiltMonitor:
         
         print()
         print("   Pushing sensor data to Firebase...")
+        print("   History & alerts enabled!")
         print("   React Native app will receive data automatically!")
         print()
         print("Press Ctrl+C to stop")
@@ -212,12 +302,10 @@ class BuildingTiltMonitor:
         
         while self.running:
             try:
-                # Read line from serial
                 if self.serial_port.in_waiting > 0:
                     line = self.serial_port.readline().decode('utf-8', errors='ignore')
                     self.process_line(line)
                 
-                # Health check - warn if no data received
                 current_time = time.time()
                 if (current_time - last_health_check) > HEALTH_CHECK_INTERVAL:
                     last_health_check = current_time
@@ -226,7 +314,6 @@ class BuildingTiltMonitor:
                     if time_since_update > HEALTH_CHECK_INTERVAL and self.update_count > 0:
                         print(f"[WARN] No data received for {int(time_since_update)} seconds")
                 
-                # Small delay to prevent CPU spinning
                 time.sleep(0.01)
                 
             except serial.SerialException as e:

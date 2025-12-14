@@ -2,19 +2,21 @@ import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
+  Dimensions,
   Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
   View,
+  Vibration,
 } from 'react-native';
 import { database } from './firebaseConfig';
-import { ref, onValue, off } from 'firebase/database';
+import { ref, onValue, off, limitToLast, query } from 'firebase/database';
+import { LineChart } from 'react-native-chart-kit';
 
 const AXES = ['x', 'y', 'z'];
 const TILT_LIMIT = 30;
-const STEP = 2.5;
 const SEVERITY_STATES = [
   {
     id: 'stable',
@@ -47,29 +49,19 @@ const ROOMS = [
   { id: 'room-6', label: 'Maintenance', tone: '#f6ffd9' },
 ];
 
-// Render order: Top to Bottom
-// 3rd Floor: Server (5), Maint (6)
-// 2nd Floor: Office A (3), Office B (4)
-// 1st Floor: Lobby (1), Security (2)
-// Note: Array indices are 0-based, so room-1 is at index 0.
 const FLOORS_RENDER = [
-  [ROOMS[4], ROOMS[5]], // Top
-  [ROOMS[2], ROOMS[3]], // Middle
-  [ROOMS[0], ROOMS[1]], // Bottom
+  [ROOMS[4], ROOMS[5]],
+  [ROOMS[2], ROOMS[3]],
+  [ROOMS[0], ROOMS[1]],
 ];
-
 
 const createInitialState = () => {
   const state = {};
   ROOMS.forEach((room) => {
-    state[room.id] = { x: -4.5, y: 3.2, z: 0 };
+    state[room.id] = { x: 0, y: 0, z: 0 };
   });
   return state;
 };
-
-const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
-const randomBetween = (min, max) =>
-  Number((Math.random() * (max - min) + min).toFixed(1));
 
 const getTiltState = (tilt) => {
   const severity = Math.max(Math.abs(tilt.x), Math.abs(tilt.y));
@@ -79,77 +71,110 @@ const getTiltState = (tilt) => {
   return { ...state, severity };
 };
 
-const AxisControl = ({ axis, value, onChange }) => (
-  <View style={styles.axisRow}>
-    <Text style={styles.axisLabel}>{axis.toUpperCase()}</Text>
-    <View style={styles.axisButtons}>
-      <Pressable
-        style={[styles.axisButton, styles.axisButtonGhost]}
-        onPress={() => onChange(value - STEP)}
-      >
-        <Text style={styles.axisButtonText}>-</Text>
-      </Pressable>
-      <Pressable
-        style={[styles.axisButton, styles.axisButtonGhost]}
-        onPress={() => onChange(value + STEP)}
-      >
-        <Text style={styles.axisButtonText}>+</Text>
-      </Pressable>
-    </View>
-    <Text style={styles.axisValue}>{value.toFixed(1)}°</Text>
-  </View>
-);
+// Window colors based on severity
+const getWindowColor = (state) => {
+  switch (state.id) {
+    case 'critical':
+      return '#ef4444'; // Red
+    case 'noticeable':
+      return '#f59e0b'; // Orange/Yellow
+    default:
+      return '#60A5FA'; // Blue (stable)
+  }
+};
+
+const screenWidth = Dimensions.get('window').width;
 
 export default function App() {
   const initialStateRef = useRef(createInitialState());
-  // State now holds tilt for each room
   const [roomTilts, setRoomTilts] = useState(initialStateRef.current);
-  // Currently selected room ID to view/control
   const [selectedRoomId, setSelectedRoomId] = useState(ROOMS[0].id);
   
   // Firebase connection state
   const [isConnected, setIsConnected] = useState(false);
   const [lastUpdate, setLastUpdate] = useState(null);
   const [firebaseError, setFirebaseError] = useState(null);
+  
+  // History data for charts
+  const [historyData, setHistoryData] = useState({});
+  
+  // Alerts
+  const [alerts, setAlerts] = useState([]);
+  const [showAlerts, setShowAlerts] = useState(false);
+  
+  // Thresholds
+  const [thresholds, setThresholds] = useState({ warning: 8, critical: 18 });
 
-  // Connect to Firebase Realtime Database
+  // Connect to Firebase
   useEffect(() => {
     if (!database) {
-      console.log('Firebase database not initialized');
       setFirebaseError('Firebase not initialized');
       return;
     }
 
-    let sensorRef;
-    try {
-      sensorRef = ref(database, 'sensors');
-      
-      const unsubscribe = onValue(sensorRef, (snapshot) => {
-        const data = snapshot.val();
-        if (data) {
-          setRoomTilts(prev => ({ ...prev, ...data }));
-          setIsConnected(true);
-          setLastUpdate(new Date().toLocaleTimeString());
-          setFirebaseError(null);
-        }
-      }, (error) => {
-        console.error('Firebase error:', error);
-        setIsConnected(false);
-        setFirebaseError(error.message);
-      });
+    const sensorRef = ref(database, 'sensors');
+    const historyRef = ref(database, 'history');
+    const alertsRef = query(ref(database, 'alerts'), limitToLast(10));
+    const thresholdsRef = ref(database, 'settings/thresholds');
 
-      // Cleanup on unmount
-      return () => {
-        if (sensorRef) {
-          off(sensorRef);
-        }
-      };
-    } catch (error) {
-      console.error('Firebase setup error:', error);
+    // Listen to sensor data
+    const unsubSensors = onValue(sensorRef, (snapshot) => {
+      const data = snapshot.val();
+      if (data) {
+        setRoomTilts(prev => ({ ...prev, ...data }));
+        setIsConnected(true);
+        setLastUpdate(new Date().toLocaleTimeString());
+        setFirebaseError(null);
+      }
+    }, (error) => {
+      setIsConnected(false);
       setFirebaseError(error.message);
-    }
-  }, []);
+    });
 
+    // Listen to history data
+    const unsubHistory = onValue(historyRef, (snapshot) => {
+      const data = snapshot.val();
+      if (data) {
+        setHistoryData(data);
+      }
+    });
+
+    // Listen to alerts
+    const unsubAlerts = onValue(alertsRef, (snapshot) => {
+      const data = snapshot.val();
+      if (data) {
+        const alertList = Object.entries(data).map(([key, value]) => ({
+          id: key,
+          ...value
+        })).reverse();
+        
+        // Check for new critical alerts
+        if (alertList.length > 0 && alertList[0].level === 'critical') {
+          const lastAlert = alerts[0];
+          if (!lastAlert || lastAlert.id !== alertList[0].id) {
+            Vibration.vibrate([0, 200, 100, 200]);
+          }
+        }
+        
+        setAlerts(alertList);
+      }
+    });
+
+    // Listen to thresholds
+    const unsubThresholds = onValue(thresholdsRef, (snapshot) => {
+      const data = snapshot.val();
+      if (data) {
+        setThresholds(data);
+      }
+    });
+
+    return () => {
+      off(sensorRef);
+      off(historyRef);
+      off(alertsRef);
+      off(thresholdsRef);
+    };
+  }, []);
 
   const windowAnimatedTilts = useRef(
     ROOMS.reduce((acc, room) => {
@@ -163,7 +188,6 @@ export default function App() {
     }, {})
   ).current;
 
-  // Animated values for the global building visualization (averaged)
   const buildingAnimatedTilt = useRef(
     AXES.reduce(
       (acc, axis) => ({
@@ -175,20 +199,10 @@ export default function App() {
   ).current;
 
   const currentTilt = roomTilts[selectedRoomId];
+  const currentHistory = historyData[selectedRoomId] || [];
 
-  const updateAxis = (axis, value) => {
-    setRoomTilts((prev) => ({
-      ...prev,
-      [selectedRoomId]: {
-        ...prev[selectedRoomId],
-        [axis]: clamp(value, -TILT_LIMIT, TILT_LIMIT),
-      },
-    }));
-  };
-
-  // Animate selected room windows + building average whenever data changes
+  // Animate tilts
   useEffect(() => {
-    // Animate per room windows
     ROOMS.forEach((room) => {
       AXES.forEach((axis) => {
         Animated.spring(windowAnimatedTilts[room.id][axis], {
@@ -201,7 +215,6 @@ export default function App() {
       });
     });
 
-    // Compute average tilt for building shell
     const averages = AXES.reduce(
       (acc, axis) => {
         const total = ROOMS.reduce(
@@ -222,7 +235,7 @@ export default function App() {
         useNativeDriver: true,
       }).start();
     });
-  }, [roomTilts, windowAnimatedTilts, buildingAnimatedTilt]);
+  }, [roomTilts]);
 
   const buildingTiltStyle = useMemo(
     () => ({
@@ -253,17 +266,37 @@ export default function App() {
 
   const { label: status, color: statusColor } = getTiltState(currentTilt);
 
-  const randomizeTilt = () => {
-    const newTilts = {};
-    ROOMS.forEach((room) => {
-      newTilts[room.id] = {
-        x: randomBetween(-20, 20),
-        y: randomBetween(-20, 20),
-        z: randomBetween(-15, 15),
-      };
-    });
-    setRoomTilts(newTilts);
-  };
+  // Prepare chart data
+  const chartData = useMemo(() => {
+    if (currentHistory.length < 2) {
+      return null;
+    }
+    
+    const labels = currentHistory.slice(-10).map((p, i) => 
+      i % 3 === 0 ? p.t?.split(':').slice(1).join(':') || '' : ''
+    );
+    
+    return {
+      labels,
+      datasets: [
+        {
+          data: currentHistory.slice(-10).map(p => p.x || 0),
+          color: (opacity = 1) => `rgba(59, 130, 246, ${opacity})`,
+          strokeWidth: 2,
+        },
+        {
+          data: currentHistory.slice(-10).map(p => p.y || 0),
+          color: (opacity = 1) => `rgba(239, 68, 68, ${opacity})`,
+          strokeWidth: 2,
+        },
+      ],
+      legend: ['X Axis', 'Y Axis'],
+    };
+  }, [currentHistory]);
+
+  // Count active alerts
+  const criticalCount = alerts.filter(a => a.level === 'critical').length;
+  const warningCount = alerts.filter(a => a.level === 'warning').length;
 
   return (
     <SafeAreaView style={styles.container}>
@@ -272,29 +305,72 @@ export default function App() {
       <View style={styles.header}>
         <View style={styles.headerTop}>
           <Text style={styles.title}>Building Tilt Monitor</Text>
-          <View
-            style={[
-              styles.connectButton,
-              isConnected && styles.connectButtonActive
-            ]}
-          >
-            <View style={[
-              styles.connectDot,
-              { backgroundColor: isConnected ? '#22c55e' : '#94a3b8' }
-            ]} />
-            <Text style={styles.connectButtonText}>
-              {isConnected ? 'Live' : 'Waiting...'}
-            </Text>
+          <View style={styles.headerRight}>
+            {alerts.length > 0 && (
+              <Pressable 
+                style={styles.alertBadge}
+                onPress={() => setShowAlerts(!showAlerts)}
+              >
+                <Text style={styles.alertBadgeText}>
+                  {criticalCount > 0 ? `🚨 ${criticalCount}` : `⚠️ ${warningCount}`}
+                </Text>
+              </Pressable>
+            )}
+            <View
+              style={[
+                styles.connectButton,
+                isConnected && styles.connectButtonActive
+              ]}
+            >
+              <View style={[
+                styles.connectDot,
+                { backgroundColor: isConnected ? '#22c55e' : '#94a3b8' }
+              ]} />
+              <Text style={styles.connectButtonText}>
+                {isConnected ? 'Live' : 'Waiting...'}
+              </Text>
+            </View>
           </View>
         </View>
         <Text style={styles.subtitle}>
           {firebaseError 
-            ? `❌ Error: ${firebaseError}`
+            ? `Error: ${firebaseError}`
             : isConnected 
-              ? `🔥 Firebase connected • Updated ${lastUpdate}` 
-              : '⏳ Waiting for sensor data from Firebase...'}
+              ? `Firebase connected | Updated ${lastUpdate}` 
+              : 'Waiting for sensor data from Firebase...'}
         </Text>
       </View>
+
+      {/* Alert Banner */}
+      {showAlerts && alerts.length > 0 && (
+        <View style={styles.alertPanel}>
+          <View style={styles.alertPanelHeader}>
+            <Text style={styles.alertPanelTitle}>Recent Alerts</Text>
+            <Pressable onPress={() => setShowAlerts(false)}>
+              <Text style={styles.alertPanelClose}>Close</Text>
+            </Pressable>
+          </View>
+          <ScrollView style={styles.alertList} horizontal={false}>
+            {alerts.slice(0, 5).map((alert) => (
+              <View 
+                key={alert.id} 
+                style={[
+                  styles.alertItem,
+                  alert.level === 'critical' ? styles.alertCritical : styles.alertWarning
+                ]}
+              >
+                <Text style={styles.alertLevel}>
+                  {alert.level === 'critical' ? '🚨' : '⚠️'} {alert.level.toUpperCase()}
+                </Text>
+                <Text style={styles.alertRoom}>
+                  {ROOMS.find(r => r.id === alert.room)?.label || alert.room}
+                </Text>
+                <Text style={styles.alertValue}>{alert.severity}°</Text>
+              </View>
+            ))}
+          </ScrollView>
+        </View>
+      )}
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
         <View style={styles.sceneContainer}>
@@ -309,15 +385,14 @@ export default function App() {
                   <View key={`floor-${idx}`} style={styles.floorRow}>
                     {floor.map((room) => {
                       const isSelected = room.id === selectedRoomId;
+                      const roomState = getTiltState(roomTilts[room.id]);
+                      const windowColor = getWindowColor(roomState);
                       const windowTiltStyle = {
                         transform: [
                           {
                             rotateZ: windowAnimatedTilts[room.id].z.interpolate({
                               inputRange: [-TILT_LIMIT, TILT_LIMIT],
-                              outputRange: [
-                                `-${TILT_LIMIT}deg`,
-                                `${TILT_LIMIT}deg`,
-                              ],
+                              outputRange: [`-${TILT_LIMIT}deg`, `${TILT_LIMIT}deg`],
                             }),
                           },
                         ],
@@ -329,14 +404,23 @@ export default function App() {
                           style={[
                             styles.windowContainer,
                             isSelected && styles.windowSelected,
+                            roomState.id === 'critical' && styles.windowCritical,
+                            roomState.id === 'noticeable' && styles.windowWarning,
                           ]}
                         >
                           <Animated.View
-                            style={[styles.windowGlass, windowTiltStyle]}
+                            style={[
+                              styles.windowGlass, 
+                              windowTiltStyle,
+                              { backgroundColor: windowColor }
+                            ]}
                           >
                             <View style={styles.windowGlare} />
                             <Text style={styles.roomTextLabel}>
                               {room.label}
+                            </Text>
+                            <Text style={styles.windowSeverity}>
+                              {roomState.severity.toFixed(1)}°
                             </Text>
                           </Animated.View>
                         </Pressable>
@@ -363,6 +447,7 @@ export default function App() {
         </View>
 
         <View style={styles.controlsContainer}>
+          {/* Sensor Readout Card */}
           <View style={styles.readoutCard}>
             <Text style={styles.readoutTitle}>
               Sensor: {ROOMS.find((r) => r.id === selectedRoomId)?.label}
@@ -372,80 +457,105 @@ export default function App() {
                 <Text style={styles.readoutLabel}>
                   {axis.toUpperCase()} axis
                 </Text>
-                <Text style={styles.readoutValue}>
+                <Text style={[
+                  styles.readoutValue,
+                  Math.abs(currentTilt[axis]) >= thresholds.critical && styles.readoutCritical,
+                  Math.abs(currentTilt[axis]) >= thresholds.warning && Math.abs(currentTilt[axis]) < thresholds.critical && styles.readoutWarning,
+                ]}>
                   {currentTilt[axis].toFixed(1)}°
                 </Text>
               </View>
             ))}
-            <Pressable style={styles.randomButton} onPress={randomizeTilt}>
-              <Text style={styles.randomButtonText}>Randomize All Sensors</Text>
-            </Pressable>
-          </View>
-
-          <View style={styles.heatmapCard}>
-            <Text style={styles.heatmapTitle}>Room Heatmap</Text>
-            <View style={styles.heatmapGrid}>
-              {FLOORS_RENDER.map((floor, idx) => (
-                <View key={`heatmap-floor-${idx}`} style={styles.heatmapRow}>
-                  {floor.map((room) => {
-                    const tilt = roomTilts[room.id];
-                    const { label, color, fill, severity } = getTiltState(tilt);
-                    const isSelected = room.id === selectedRoomId;
-                    return (
-                      <Pressable
-                        key={`heatmap-${room.id}`}
-                        onPress={() => setSelectedRoomId(room.id)}
-                        style={[
-                          styles.heatmapCell,
-                          { backgroundColor: fill, borderColor: color },
-                          isSelected && styles.heatmapCellSelected,
-                        ]}
-                      >
-                        <Text style={styles.heatmapRoomText}>{room.label}</Text>
-                        <Text style={styles.heatmapValue}>
-                          {severity.toFixed(1)}°
-                        </Text>
-                        <Text style={[styles.heatmapBadge, { color }]}>
-                          {label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              ))}
-            </View>
-            <View style={styles.heatmapLegend}>
-              {SEVERITY_STATES.map((state) => (
-                <View key={state.id} style={styles.heatmapLegendItem}>
-                  <View
-                    style={[
-                      styles.heatmapLegendSwatch,
-                      { backgroundColor: state.fill, borderColor: state.color },
-                    ]}
-                  />
-                  <View>
-                    <Text style={styles.heatmapLegendLabel}>{state.label}</Text>
-                    <Text style={styles.heatmapLegendRange}>
-                      {state.id === 'critical'
-                        ? '≥ 18°'
-                        : `< ${state.max.toFixed(0)}°`}
-                    </Text>
-                  </View>
-                </View>
-              ))}
+            
+            {/* Threshold Indicators */}
+            <View style={styles.thresholdIndicator}>
+              <View style={styles.thresholdItem}>
+                <View style={[styles.thresholdDot, { backgroundColor: '#f7b32b' }]} />
+                <Text style={styles.thresholdText}>Warning: {thresholds.warning}°</Text>
+              </View>
+              <View style={styles.thresholdItem}>
+                <View style={[styles.thresholdDot, { backgroundColor: '#ff5964' }]} />
+                <Text style={styles.thresholdText}>Critical: {thresholds.critical}°</Text>
+              </View>
             </View>
           </View>
 
-          <View style={styles.controlsCard}>
-            <Text style={styles.controlsTitle}>Manual Override</Text>
-            {AXES.map((axis) => (
-              <AxisControl
-                key={axis}
-                axis={axis}
-                value={currentTilt[axis]}
-                onChange={(value) => updateAxis(axis, value)}
+          {/* History Chart */}
+          {chartData && (
+            <View style={styles.chartCard}>
+              <Text style={styles.chartTitle}>Tilt History</Text>
+              <LineChart
+                data={chartData}
+                width={screenWidth - 60}
+                height={180}
+                yAxisSuffix="°"
+                yAxisInterval={1}
+                chartConfig={{
+                  backgroundColor: '#ffffff',
+                  backgroundGradientFrom: '#ffffff',
+                  backgroundGradientTo: '#ffffff',
+                  decimalPlaces: 1,
+                  color: (opacity = 1) => `rgba(14, 23, 44, ${opacity})`,
+                  labelColor: (opacity = 1) => `rgba(100, 116, 139, ${opacity})`,
+                  style: { borderRadius: 16 },
+                  propsForDots: {
+                    r: '3',
+                    strokeWidth: '1',
+                  },
+                  propsForBackgroundLines: {
+                    strokeDasharray: '',
+                    stroke: '#e2e8f0',
+                    strokeWidth: 1,
+                  },
+                }}
+                bezier
+                style={styles.chart}
+                withInnerLines={true}
+                withOuterLines={false}
+                withVerticalLines={false}
+                withHorizontalLines={true}
+                fromZero={false}
               />
-            ))}
+              <View style={styles.chartLegend}>
+                <View style={styles.chartLegendItem}>
+                  <View style={[styles.chartLegendDot, { backgroundColor: '#3b82f6' }]} />
+                  <Text style={styles.chartLegendText}>X Axis</Text>
+                </View>
+                <View style={styles.chartLegendItem}>
+                  <View style={[styles.chartLegendDot, { backgroundColor: '#ef4444' }]} />
+                  <Text style={styles.chartLegendText}>Y Axis</Text>
+                </View>
+              </View>
+            </View>
+          )}
+
+          {/* Status Legend */}
+          <View style={styles.legendCard}>
+            <Text style={styles.legendTitle}>Building Status Legend</Text>
+            <View style={styles.legendRow}>
+              <View style={styles.legendItem}>
+                <View style={[styles.legendColor, { backgroundColor: '#60A5FA' }]} />
+                <View>
+                  <Text style={styles.legendLabel}>Stable</Text>
+                  <Text style={styles.legendRange}>&lt; {thresholds.warning}°</Text>
+                </View>
+              </View>
+              <View style={styles.legendItem}>
+                <View style={[styles.legendColor, { backgroundColor: '#f59e0b' }]} />
+                <View>
+                  <Text style={styles.legendLabel}>Warning</Text>
+                  <Text style={styles.legendRange}>{thresholds.warning}° - {thresholds.critical}°</Text>
+                </View>
+              </View>
+              <View style={styles.legendItem}>
+                <View style={[styles.legendColor, { backgroundColor: '#ef4444' }]} />
+                <View>
+                  <Text style={styles.legendLabel}>Critical</Text>
+                  <Text style={styles.legendRange}>≥ {thresholds.critical}°</Text>
+                </View>
+              </View>
+            </View>
+            <Text style={styles.legendHint}>Tap a room on the building to view details</Text>
           </View>
         </View>
       </ScrollView>
@@ -468,12 +578,12 @@ const styles = StyleSheet.create({
     paddingBottom: 10,
   },
   title: {
-    fontSize: 28,
+    fontSize: 24,
     fontWeight: '700',
     color: '#0e172c',
   },
   subtitle: {
-    fontSize: 14,
+    fontSize: 13,
     color: '#5c6370',
     marginTop: 4,
   },
@@ -481,6 +591,23 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+  },
+  headerRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  alertBadge: {
+    backgroundColor: '#fef2f2',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#fecaca',
+  },
+  alertBadgeText: {
+    fontSize: 12,
+    fontWeight: '600',
   },
   connectButton: {
     flexDirection: 'row',
@@ -507,13 +634,74 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#0e172c',
   },
+  alertPanel: {
+    backgroundColor: '#fff',
+    marginHorizontal: 20,
+    marginBottom: 10,
+    borderRadius: 16,
+    padding: 16,
+    shadowColor: '#000',
+    shadowOpacity: 0.1,
+    shadowRadius: 10,
+    elevation: 3,
+  },
+  alertPanelHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  alertPanelTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#0e172c',
+  },
+  alertPanelClose: {
+    fontSize: 14,
+    color: '#64748b',
+    fontWeight: '600',
+  },
+  alertList: {
+    maxHeight: 150,
+  },
+  alertItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 8,
+    marginBottom: 6,
+    gap: 12,
+  },
+  alertCritical: {
+    backgroundColor: '#fef2f2',
+  },
+  alertWarning: {
+    backgroundColor: '#fffbeb',
+  },
+  alertLevel: {
+    fontSize: 12,
+    fontWeight: '700',
+    width: 80,
+  },
+  alertRoom: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#0e172c',
+    flex: 1,
+  },
+  alertValue: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#0e172c',
+  },
   sceneContainer: {
     alignItems: 'center',
-    marginBottom: 32,
+    marginBottom: 24,
   },
   scene: {
     width: '100%',
-    height: 360,
+    height: 340,
     position: 'relative',
     justifyContent: 'flex-end',
     alignItems: 'center',
@@ -561,16 +749,16 @@ const styles = StyleSheet.create({
   roof: {
     width: 200,
     height: 18,
-    backgroundColor: '#C2410C', // Dark orange/red
+    backgroundColor: '#C2410C',
     borderRadius: 4,
     borderWidth: 3,
     borderColor: '#1A202C',
-    marginBottom: -3, // Overlap slightly
+    marginBottom: -3,
     zIndex: 20,
   },
   buildingBody: {
     width: 170,
-    backgroundColor: '#FCD34D', // Yellow facade
+    backgroundColor: '#FCD34D',
     borderWidth: 3,
     borderColor: '#1A202C',
     paddingVertical: 14,
@@ -588,7 +776,7 @@ const styles = StyleSheet.create({
   windowContainer: {
     width: 55,
     height: 55,
-    backgroundColor: '#1A202C', // Border color for window
+    backgroundColor: '#1A202C',
     padding: 3,
     borderRadius: 3,
   },
@@ -596,20 +784,48 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: '#fff',
   },
+  windowCritical: {
+    borderWidth: 2,
+    borderColor: '#ff5964',
+    shadowColor: '#ef4444',
+    shadowOpacity: 0.8,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 0 },
+    elevation: 8,
+  },
+  windowWarning: {
+    borderWidth: 2,
+    borderColor: '#f59e0b',
+    shadowColor: '#f59e0b',
+    shadowOpacity: 0.5,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 0 },
+    elevation: 4,
+  },
   windowGlass: {
     flex: 1,
-    backgroundColor: '#60A5FA', // Blue window
+    backgroundColor: '#60A5FA',
     position: 'relative',
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
   },
   roomTextLabel: {
-    fontSize: 8,
+    fontSize: 7,
     fontWeight: 'bold',
-    color: 'rgba(255,255,255,0.85)',
+    color: 'rgba(255,255,255,0.9)',
     textAlign: 'center',
     zIndex: 2,
+  },
+  windowSeverity: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#fff',
+    textAlign: 'center',
+    zIndex: 2,
+    textShadowColor: 'rgba(0,0,0,0.3)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2,
   },
   windowGlare: {
     position: 'absolute',
@@ -636,7 +852,7 @@ const styles = StyleSheet.create({
   },
   doorPanel: {
     flex: 1,
-    backgroundColor: '#78350F', // Brown door
+    backgroundColor: '#78350F',
     borderTopLeftRadius: 18,
     borderTopRightRadius: 18,
     position: 'relative',
@@ -653,7 +869,7 @@ const styles = StyleSheet.create({
   base: {
     width: 200,
     height: 12,
-    backgroundColor: '#4A2511', // Dark brown base
+    backgroundColor: '#4A2511',
     borderRadius: 4,
     borderWidth: 3,
     borderColor: '#1A202C',
@@ -732,105 +948,36 @@ const styles = StyleSheet.create({
     color: '#0e172c',
     fontVariant: ['tabular-nums'],
   },
-  randomButton: {
-    marginTop: 8,
-    backgroundColor: '#0f172a',
-    paddingVertical: 14,
-    borderRadius: 12,
-    alignItems: 'center',
+  readoutWarning: {
+    color: '#f7b32b',
   },
-  randomButtonText: {
-    color: '#fff',
-    fontWeight: '700',
-    fontSize: 15,
+  readoutCritical: {
+    color: '#ff5964',
   },
-  heatmapCard: {
-    backgroundColor: '#fff',
-    borderRadius: 20,
-    padding: 20,
-    shadowColor: '#000',
-    shadowOpacity: 0.05,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 2,
-  },
-  heatmapTitle: {
-    fontSize: 18,
-    fontWeight: '800',
-    color: '#0e172c',
-    marginBottom: 16,
-  },
-  heatmapGrid: {
-    gap: 12,
-    marginBottom: 16,
-  },
-  heatmapRow: {
+  thresholdIndicator: {
     flexDirection: 'row',
-    gap: 12,
-  },
-  heatmapCell: {
-    flex: 1,
-    paddingVertical: 14,
-    paddingHorizontal: 12,
-    borderRadius: 16,
-    borderWidth: 2,
-  },
-  heatmapCellSelected: {
-    shadowColor: '#0e172c',
-    shadowOpacity: 0.15,
-    shadowRadius: 6,
-    shadowOffset: { width: 0, height: 3 },
-    elevation: 3,
-  },
-  heatmapRoomText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#0e172c',
-    marginBottom: 4,
-  },
-  heatmapValue: {
-    fontSize: 20,
-    fontWeight: '800',
-    color: '#0e172c',
-    fontVariant: ['tabular-nums'],
-    marginBottom: 6,
-  },
-  heatmapBadge: {
-    fontSize: 12,
-    fontWeight: '700',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  heatmapLegend: {
+    justifyContent: 'space-around',
+    marginTop: 12,
+    paddingTop: 12,
     borderTopWidth: 1,
     borderTopColor: '#e2e8f0',
-    paddingTop: 12,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    flexWrap: 'wrap',
-    gap: 12,
   },
-  heatmapLegendItem: {
+  thresholdItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 6,
   },
-  heatmapLegendSwatch: {
-    width: 28,
-    height: 28,
-    borderRadius: 8,
-    borderWidth: 2,
+  thresholdDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
   },
-  heatmapLegendLabel: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#0e172c',
-  },
-  heatmapLegendRange: {
+  thresholdText: {
     fontSize: 12,
-    color: '#475569',
+    color: '#64748b',
+    fontWeight: '500',
   },
-  controlsCard: {
+  chartCard: {
     backgroundColor: '#fff',
     borderRadius: 20,
     padding: 20,
@@ -840,51 +987,85 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 2 },
     elevation: 2,
   },
-  controlsTitle: {
+  chartTitle: {
     fontSize: 18,
     fontWeight: '800',
     color: '#0e172c',
     marginBottom: 16,
   },
-  axisRow: {
+  chart: {
+    marginLeft: -10,
+    borderRadius: 16,
+  },
+  chartLegend: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 12,
-  },
-  axisLabel: {
-    fontWeight: '800',
-    fontSize: 16,
-    color: '#0e172c',
-    width: 40,
-  },
-  axisButtons: {
-    flexDirection: 'row',
-    gap: 12,
-  },
-  axisButton: {
-    width: 48,
-    height: 48,
-    borderRadius: 14,
-    alignItems: 'center',
     justifyContent: 'center',
+    gap: 24,
+    marginTop: 12,
   },
-  axisButtonGhost: {
-    borderWidth: 2,
-    borderColor: '#e2e8f0',
-    backgroundColor: '#f8fafc',
+  chartLegendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
-  axisButtonText: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: '#0f172a',
+  chartLegendDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
   },
-  axisValue: {
-    fontWeight: '700',
+  chartLegendText: {
+    fontSize: 12,
+    color: '#64748b',
+    fontWeight: '500',
+  },
+  legendCard: {
+    backgroundColor: '#fff',
+    borderRadius: 20,
+    padding: 20,
+    shadowColor: '#000',
+    shadowOpacity: 0.05,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 2,
+  },
+  legendTitle: {
     fontSize: 16,
-    fontVariant: ['tabular-nums'],
+    fontWeight: '700',
     color: '#0e172c',
-    width: 50,
-    textAlign: 'right',
+    marginBottom: 16,
+  },
+  legendRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  legendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+  },
+  legendColor: {
+    width: 24,
+    height: 24,
+    borderRadius: 6,
+    borderWidth: 2,
+    borderColor: '#1A202C',
+  },
+  legendLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0e172c',
+  },
+  legendRange: {
+    fontSize: 10,
+    color: '#64748b',
+  },
+  legendHint: {
+    fontSize: 12,
+    color: '#94a3b8',
+    textAlign: 'center',
+    marginTop: 16,
+    fontStyle: 'italic',
   },
 });
