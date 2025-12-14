@@ -1,0 +1,7 @@
+# Building Tilt Monitor - Raspberry Pi Dependencies
+# Install: pip install -r requirements.txt
+
+pyserial==3.5
+firebase-admin==6.4.0
+python-dotenv==1.0.0
+

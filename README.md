@@ -1,41 +1,46 @@
 # 🏢 Building Tilt Monitor
 
-A real-time building tilt monitoring system using MPU6050 sensors, Arduino, Raspberry Pi, and a React Native mobile app.
+A real-time building tilt monitoring system using MPU6050 sensors, Arduino, Raspberry Pi (Python), Firebase, and a React Native mobile app.
 
 ![React Native](https://img.shields.io/badge/React%20Native-0.81-blue)
 ![Expo](https://img.shields.io/badge/Expo-54-black)
+![Python](https://img.shields.io/badge/Python-3.9+-yellow)
+![Firebase](https://img.shields.io/badge/Firebase-Realtime%20DB-orange)
 ![Arduino](https://img.shields.io/badge/Arduino-Compatible-teal)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 ## 📋 Overview
 
-This project monitors structural tilt across 6 different rooms/zones in a building using MPU6050 accelerometer/gyroscope sensors. Data is collected via Arduino, transmitted through a Raspberry Pi WebSocket server, and displayed in real-time on a mobile app.
+This project monitors structural tilt across 6 different rooms/zones in a building using MPU6050 accelerometer/gyroscope sensors. Data is collected via Arduino, transmitted through a Raspberry Pi to Firebase, and displayed in real-time on a mobile app.
 
 ### Features
 
 - 🏠 **6-Room Monitoring** - Individual tilt tracking for each zone
 - 📊 **Real-time Visualization** - Animated 3D building representation
 - 🎨 **Severity Heatmap** - Color-coded status (Stable/Noticeable/Critical)
+- 🔥 **Firebase Integration** - No network configuration needed
 - 📱 **Mobile App** - Cross-platform (iOS/Android) via Expo
 - 🔌 **Demo Mode** - Test the app without hardware
 
 ## 🏗️ System Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                     SYSTEM ARCHITECTURE                         │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│   MPU6050 ──┐                                                   │
-│   MPU6050 ──┤                                                   │
-│   MPU6050 ──┼── TCA9548A ──── Arduino ════ USB ════ Raspberry Pi│
-│   MPU6050 ──┤   (I2C Mux)                          (server.js)  │
-│   MPU6050 ──┤                                           ║       │
-│   MPU6050 ──┘                                           ║ WiFi  │
-│                                                         ║       │
-│                                                    📱 Phone     │
-│                                                   (Expo App)    │
-└─────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────┐
+│                      SYSTEM ARCHITECTURE                             │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│   MPU6050 ──┐                                                        │
+│   MPU6050 ──┤                                                        │
+│   MPU6050 ──┼── TCA9548A ──── Arduino ════ USB ════ Raspberry Pi    │
+│   MPU6050 ──┤   (I2C Mux)                          (Python)         │
+│   MPU6050 ──┤                                           ║           │
+│   MPU6050 ──┘                                           ║           │
+│                                                    🔥 Firebase       │
+│                                                    (Realtime DB)    │
+│                                                         ║           │
+│                                                    📱 Phone         │
+│                                                   (React Native)    │
+└─────────────────────────────────────────────────────────────────────┘
 ```
 
 ## 🛠️ Hardware Requirements
@@ -45,7 +50,7 @@ This project monitors structural tilt across 6 different rooms/zones in a buildi
 | Arduino Uno/Nano | 1 | Microcontroller for sensor reading |
 | MPU6050 | 6 | Accelerometer/Gyroscope sensors |
 | TCA9548A | 1 | I2C Multiplexer (8-channel) |
-| Raspberry Pi | 1 | WebSocket server host |
+| Raspberry Pi | 1 | Python server host |
 | Jumper Wires | ~30 | For connections |
 | USB Cable | 1 | Arduino to Raspberry Pi |
 
@@ -88,13 +93,7 @@ git clone https://github.com/YOUR_USERNAME/building-tilt.git
 cd building-tilt
 ```
 
-### 2. Install Dependencies
-
-```bash
-npm install
-```
-
-### 3. Upload Arduino Code
+### 2. Upload Arduino Code
 
 1. Open `arduino/building_tilt_sensor.ino` in Arduino IDE
 2. Install required libraries:
@@ -103,36 +102,54 @@ npm install
 3. Select your Arduino board and port
 4. Upload the sketch
 
-### 4. Setup Raspberry Pi Server
+### 3. Setup Raspberry Pi (Python)
 
 ```bash
-# On Raspberry Pi
-cd building-tilt
+# Navigate to raspberry-pi folder
+cd raspberry-pi
 
-# Install Node.js if not present
-curl -fsSL https://deb.nodesource.com/setup_18.x | sudo -E bash -
-sudo apt-get install -y nodejs
+# Run setup script
+chmod +x setup.sh
+./setup.sh
 
-# Install dependencies
-npm install
-
-# Find Arduino serial port
-ls /dev/tty*  # Look for ttyUSB0 or ttyACM0
-
-# Update SERIAL_PORT in server.js if needed
-
-# Give serial port permissions
-sudo usermod -a -G dialout $USER
-# Log out and back in
-
-# Start the server
-npm run server
+# Or manual setup:
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 ```
 
-### 5. Run the Mobile App
+#### Configure Firebase
+
+1. Go to [Firebase Console](https://console.firebase.google.com/)
+2. Select your project → Project Settings → Service Accounts
+3. Click "Generate new private key"
+4. Save as `serviceAccountKey.json` in the `raspberry-pi` folder
+
+#### Configure Serial Port
 
 ```bash
-# On your development machine
+# Find Arduino port
+ls /dev/ttyUSB* /dev/ttyACM*
+
+# Copy and edit config
+cp env.example.txt .env
+nano .env  # Update SERIAL_PORT if needed
+```
+
+#### Run the Server
+
+```bash
+source venv/bin/activate
+python main.py
+```
+
+### 4. Run the Mobile App
+
+```bash
+# In project root, install dependencies
+npm install
+
+# Start Expo
 npm start
 
 # Or for specific platforms
@@ -142,34 +159,35 @@ npm run ios
 
 ## 📱 Using the App
 
+### Live Mode (With Hardware)
+1. Ensure Raspberry Pi Python server is running
+2. The app automatically connects via Firebase
+3. View real-time sensor data from all 6 rooms!
+
 ### Demo Mode (No Hardware)
 1. Open the app
 2. Use "Randomize All Sensors" to simulate data
 3. Tap rooms to view individual sensor readings
 
-### Live Mode (With Hardware)
-1. Ensure Raspberry Pi server is running
-2. Tap "Connect" button in the app
-3. Enter your Raspberry Pi's IP address
-4. View real-time sensor data!
-
-To find your Pi's IP:
-```bash
-hostname -I
-```
-
 ## 📁 Project Structure
 
 ```
 building-tilt/
-├── App.js              # Main React Native application
-├── server.js           # Raspberry Pi WebSocket server
+├── App.js                    # Main React Native application
+├── firebaseConfig.js         # Firebase client configuration
 ├── arduino/
-│   └── building_tilt_sensor.ino  # Arduino sketch
-├── assets/             # App icons and images
-├── package.json        # Node.js dependencies
-├── app.json            # Expo configuration
-└── README.md           # This file
+│   ├── building_tilt_sensor.ino   # Full 6-sensor Arduino sketch
+│   └── single_sensor_test.ino     # Single sensor test sketch
+├── raspberry-pi/
+│   ├── main.py               # Python Firebase server
+│   ├── config.py             # Configuration settings
+│   ├── requirements.txt      # Python dependencies
+│   ├── setup.sh              # Setup script
+│   └── README.md             # Pi-specific documentation
+├── assets/                   # App icons and images
+├── package.json              # Node.js dependencies
+├── app.json                  # Expo configuration
+└── README.md                 # This file
 ```
 
 ## 🎨 Severity Levels
@@ -182,12 +200,12 @@ building-tilt/
 
 ## 🔧 Configuration
 
-### Server Configuration (`server.js`)
+### Raspberry Pi Configuration (`raspberry-pi/config.py`)
 
-```javascript
-const SERIAL_PORT = '/dev/ttyUSB0';  // Arduino port
-const BAUD_RATE = 115200;            // Must match Arduino
-const WS_PORT = 8080;                // WebSocket port
+```python
+SERIAL_PORT = '/dev/ttyUSB0'  # Arduino port
+BAUD_RATE = 115200            # Must match Arduino
+DATABASE_URL = 'https://your-project.firebasedatabase.app'
 ```
 
 ### Arduino Configuration
@@ -199,16 +217,15 @@ const WS_PORT = 8080;                // WebSocket port
 
 ## 🐛 Troubleshooting
 
-### App can't connect to server
-- Ensure phone and Raspberry Pi are on the same WiFi network
-- Check if server is running: `npm run server`
-- Verify IP address is correct
-- Check firewall settings on Pi
+### Firebase connection issues
+- Verify `serviceAccountKey.json` exists
+- Check database URL matches your Firebase project
+- Ensure Realtime Database rules allow read/write
 
 ### Arduino not detected
 - Check USB connection
 - Verify serial port: `ls /dev/tty*`
-- Ensure proper permissions: `sudo chmod 666 /dev/ttyUSB0`
+- Add user to dialout group: `sudo usermod -a -G dialout $USER`
 
 ### Sensor readings are wrong
 - Check I2C connections
@@ -223,13 +240,9 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 Contributions are welcome! Please feel free to submit a Pull Request.
 
-## 👥 Authors
-
-- Your Name - Initial work
-
 ## 🙏 Acknowledgments
 
 - MPU6050 library by Electronic Cats
+- Firebase Admin SDK for Python
 - Expo team for the amazing framework
 - React Native community
-

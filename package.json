@@ -10,6 +10,9 @@
     "web": "expo start --web",
     "server": "node server.js",
     "server:win": "node server-windows.js",
+    "server:firebase": "node server-firebase.js",
+    "server:pi": "node server-pi-firebase.js",
+    "server:test": "node server-test.js",
     "tunnel": "expo start --tunnel"
   },
   "keywords": [
@@ -29,6 +32,8 @@
     "@expo/ngrok": "^4.1.3",
     "expo": "~54.0.27",
     "expo-status-bar": "~3.0.9",
+    "firebase": "^10.7.1",
+    "firebase-admin": "^12.0.0",
     "react": "19.1.0",
     "react-dom": "19.1.0",
     "react-native": "0.81.5",

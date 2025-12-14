@@ -33,6 +33,18 @@ yarn-error.*
 
 # local env files
 .env*.local
+.env
+
+# Firebase credentials (NEVER commit these!)
+serviceAccountKey.json
+**/serviceAccountKey.json
+
+# Python
+raspberry-pi/venv/
+raspberry-pi/__pycache__/
+__pycache__/
+*.pyc
+*.pyo
 
 # typescript
 *.tsbuildinfo

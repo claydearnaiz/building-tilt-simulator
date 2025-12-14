@@ -2,15 +2,15 @@ import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
-  Modal,
   Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { database } from './firebaseConfig';
+import { ref, onValue, off } from 'firebase/database';
 
 const AXES = ['x', 'y', 'z'];
 const TILT_LIMIT = 30;
@@ -107,96 +107,47 @@ export default function App() {
   // Currently selected room ID to view/control
   const [selectedRoomId, setSelectedRoomId] = useState(ROOMS[0].id);
   
-  // WebSocket connection state
-  const [serverIP, setServerIP] = useState('');
+  // Firebase connection state
   const [isConnected, setIsConnected] = useState(false);
-  const [isConnecting, setIsConnecting] = useState(false);
-  const [showConnectModal, setShowConnectModal] = useState(false);
-  const [connectionError, setConnectionError] = useState('');
-  const wsRef = useRef(null);
-  const WS_PORT = 8080;
+  const [lastUpdate, setLastUpdate] = useState(null);
+  const [firebaseError, setFirebaseError] = useState(null);
 
-  // Connect to Raspberry Pi WebSocket server
-  const connectToServer = (ip) => {
-    if (!ip || ip.trim() === '') {
-      setConnectionError('Please enter an IP address');
+  // Connect to Firebase Realtime Database
+  useEffect(() => {
+    if (!database) {
+      console.log('Firebase database not initialized');
+      setFirebaseError('Firebase not initialized');
       return;
     }
 
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      return;
-    }
-
-    setIsConnecting(true);
-    setConnectionError('');
-    const wsUrl = `ws://${ip.trim()}:${WS_PORT}`;
-    
+    let sensorRef;
     try {
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      // Set connection timeout
-      const timeout = setTimeout(() => {
-        if (ws.readyState !== WebSocket.OPEN) {
-          ws.close();
-          setConnectionError('Connection timeout - check IP and server');
-          setIsConnecting(false);
+      sensorRef = ref(database, 'sensors');
+      
+      const unsubscribe = onValue(sensorRef, (snapshot) => {
+        const data = snapshot.val();
+        if (data) {
+          setRoomTilts(prev => ({ ...prev, ...data }));
+          setIsConnected(true);
+          setLastUpdate(new Date().toLocaleTimeString());
+          setFirebaseError(null);
         }
-      }, 5000);
-
-      ws.onopen = () => {
-        clearTimeout(timeout);
-        console.log('Connected to Raspberry Pi');
-        setIsConnected(true);
-        setIsConnecting(false);
-        setShowConnectModal(false);
-        setServerIP(ip.trim());
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const sensorData = JSON.parse(event.data);
-          setRoomTilts(prev => ({ ...prev, ...sensorData }));
-        } catch (e) {
-          console.log('Parse error:', event.data);
-        }
-      };
-
-      ws.onerror = () => {
-        clearTimeout(timeout);
-        setConnectionError('Connection failed - is the server running?');
-      };
-
-      ws.onclose = () => {
-        clearTimeout(timeout);
-        console.log('Disconnected from Raspberry Pi');
+      }, (error) => {
+        console.error('Firebase error:', error);
         setIsConnected(false);
-        setIsConnecting(false);
-        wsRef.current = null;
+        setFirebaseError(error.message);
+      });
+
+      // Cleanup on unmount
+      return () => {
+        if (sensorRef) {
+          off(sensorRef);
+        }
       };
     } catch (error) {
-      console.error('Connection error:', error);
-      setConnectionError('Invalid IP address format');
-      setIsConnecting(false);
+      console.error('Firebase setup error:', error);
+      setFirebaseError(error.message);
     }
-  };
-
-  // Disconnect from server
-  const disconnectFromServer = () => {
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-    setIsConnected(false);
-  };
-
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      if (wsRef.current) {
-        wsRef.current.close();
-      }
-    };
   }, []);
 
 
@@ -317,105 +268,31 @@ export default function App() {
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar style="dark" />
-      
-      {/* Connection Modal */}
-      <Modal
-        visible={showConnectModal}
-        transparent={true}
-        animationType="fade"
-        onRequestClose={() => setShowConnectModal(false)}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Connect to Raspberry Pi</Text>
-            <Text style={styles.modalSubtitle}>
-              Enter the IP address of your Raspberry Pi running the server
-            </Text>
-            
-            <TextInput
-              style={styles.ipInput}
-              placeholder="e.g. 192.168.1.50 or localhost"
-              placeholderTextColor="#94a3b8"
-              value={serverIP}
-              onChangeText={setServerIP}
-              keyboardType="default"
-              autoCapitalize="none"
-              autoCorrect={false}
-              autoFocus={true}
-            />
-            
-            {connectionError ? (
-              <Text style={styles.errorText}>{connectionError}</Text>
-            ) : null}
-            
-            <View style={styles.modalButtons}>
-              <Pressable
-                style={styles.modalButtonCancel}
-                onPress={() => {
-                  setShowConnectModal(false);
-                  setConnectionError('');
-                }}
-              >
-                <Text style={styles.modalButtonCancelText}>Cancel</Text>
-              </Pressable>
-              
-              <Pressable
-                style={[styles.modalButtonConnect, isConnecting && styles.modalButtonDisabled]}
-                onPress={() => connectToServer(serverIP)}
-                disabled={isConnecting}
-              >
-                <Text style={styles.modalButtonConnectText}>
-                  {isConnecting ? 'Connecting...' : 'Connect'}
-                </Text>
-              </Pressable>
-            </View>
-            
-            <Text style={styles.modalHint}>
-              💡 Run "hostname -I" on your Pi to find the IP
-            </Text>
-            
-            <Pressable
-              style={styles.quickConnectButton}
-              onPress={() => {
-                setServerIP('192.168.1.6');
-                connectToServer('192.168.1.6');
-              }}
-            >
-              <Text style={styles.quickConnectText}>⚡ Quick Connect: 192.168.1.6</Text>
-            </Pressable>
-          </View>
-        </View>
-      </Modal>
 
       <View style={styles.header}>
         <View style={styles.headerTop}>
           <Text style={styles.title}>Building Tilt Monitor</Text>
-          <Pressable
+          <View
             style={[
               styles.connectButton,
               isConnected && styles.connectButtonActive
             ]}
-            onPress={() => {
-              if (isConnected) {
-                disconnectFromServer();
-              } else {
-                setShowConnectModal(true);
-              }
-            }}
           >
             <View style={[
               styles.connectDot,
               { backgroundColor: isConnected ? '#22c55e' : '#94a3b8' }
             ]} />
             <Text style={styles.connectButtonText}>
-              {isConnected ? 'Live' : 'Connect'}
+              {isConnected ? 'Live' : 'Waiting...'}
             </Text>
-          </Pressable>
+          </View>
         </View>
         <Text style={styles.subtitle}>
-          {isConnected 
-            ? `📡 Connected to ${serverIP}` 
-            : 'Demo mode — tap Connect to link Raspberry Pi'}
+          {firebaseError 
+            ? `❌ Error: ${firebaseError}`
+            : isConnected 
+              ? `🔥 Firebase connected • Updated ${lastUpdate}` 
+              : '⏳ Waiting for sensor data from Firebase...'}
         </Text>
       </View>
 
@@ -620,117 +497,10 @@ const styles = StyleSheet.create({
     backgroundColor: '#f0fdf4',
     borderColor: '#22c55e',
   },
-  connectButtonConnecting: {
-    backgroundColor: '#fffbeb',
-    borderColor: '#f59e0b',
-  },
   connectDot: {
     width: 8,
     height: 8,
     borderRadius: 4,
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 20,
-  },
-  modalContent: {
-    backgroundColor: '#fff',
-    borderRadius: 20,
-    padding: 24,
-    width: '100%',
-    maxWidth: 340,
-    shadowColor: '#000',
-    shadowOpacity: 0.25,
-    shadowRadius: 20,
-    shadowOffset: { width: 0, height: 10 },
-    elevation: 10,
-  },
-  modalTitle: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: '#0e172c',
-    marginBottom: 8,
-    textAlign: 'center',
-  },
-  modalSubtitle: {
-    fontSize: 14,
-    color: '#64748b',
-    textAlign: 'center',
-    marginBottom: 20,
-  },
-  ipInput: {
-    backgroundColor: '#f1f5f9',
-    borderRadius: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    fontSize: 18,
-    color: '#0e172c',
-    textAlign: 'center',
-    borderWidth: 2,
-    borderColor: '#e2e8f0',
-    marginBottom: 12,
-  },
-  errorText: {
-    color: '#ef4444',
-    fontSize: 13,
-    textAlign: 'center',
-    marginBottom: 12,
-  },
-  modalButtons: {
-    flexDirection: 'row',
-    gap: 12,
-    marginTop: 8,
-  },
-  modalButtonCancel: {
-    flex: 1,
-    paddingVertical: 14,
-    borderRadius: 12,
-    backgroundColor: '#f1f5f9',
-    alignItems: 'center',
-  },
-  modalButtonCancelText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#64748b',
-  },
-  modalButtonConnect: {
-    flex: 1,
-    paddingVertical: 14,
-    borderRadius: 12,
-    backgroundColor: '#0f172a',
-    alignItems: 'center',
-  },
-  modalButtonDisabled: {
-    backgroundColor: '#94a3b8',
-  },
-  modalButtonConnectText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#fff',
-  },
-  modalHint: {
-    fontSize: 12,
-    color: '#94a3b8',
-    textAlign: 'center',
-    marginTop: 16,
-  },
-  quickConnectButton: {
-    marginTop: 12,
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    backgroundColor: '#dbeafe',
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#3b82f6',
-  },
-  quickConnectText: {
-    color: '#1d4ed8',
-    fontWeight: '600',
-    fontSize: 14,
-    textAlign: 'center',
   },
   connectButtonText: {
     fontSize: 12,
