@@ -11,7 +11,7 @@ load_dotenv()
 # - /dev/ttyUSB0 (most USB-to-serial adapters)
 # - /dev/ttyACM0 (Arduino Uno, Mega, etc.)
 # For Windows: COM3, COM4, etc.
-SERIAL_PORT = os.getenv('SERIAL_PORT', '/dev/ttyUSB0')
+SERIAL_PORT = os.getenv('SERIAL_PORT', 'COM3')
 BAUD_RATE = int(os.getenv('BAUD_RATE', '115200'))
 
 # Firebase Configuration
@@ -27,4 +27,6 @@ SERVICE_ACCOUNT_KEY = os.getenv('SERVICE_ACCOUNT_KEY', 'serviceAccountKey.json')
 UPDATE_LOG_INTERVAL = 20  # Log every N updates
 RECONNECT_DELAY = 5  # Seconds to wait before reconnecting
 HEALTH_CHECK_INTERVAL = 10  # Seconds between health checks
+
+
 

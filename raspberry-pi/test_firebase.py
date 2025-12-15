@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
 Firebase Test Script - Simulates sensor data without Arduino
-Includes history storage and alert checking.
+Optimized for real-time performance.
 """
 
-import json
 import math
 import random
 import time
@@ -12,7 +11,6 @@ import sys
 import os
 from datetime import datetime
 from pathlib import Path
-from collections import deque
 
 # Force unbuffered output
 os.environ['PYTHONUNBUFFERED'] = '1'
@@ -22,13 +20,10 @@ from firebase_admin import credentials, db
 
 from config import DATABASE_URL, SERVICE_ACCOUNT_KEY
 
-# Room configuration (matches React Native app)
+# Room configuration
 ROOMS = ['room-1', 'room-2', 'room-3', 'room-4', 'room-5', 'room-6']
-HISTORY_MAX_POINTS = 50
-HISTORY_SAVE_INTERVAL = 5
 
 def log(msg):
-    """Print with immediate flush."""
     print(msg, flush=True)
 
 def init_firebase():
@@ -37,86 +32,61 @@ def init_firebase():
     
     if not key_path.exists():
         log("[ERROR] serviceAccountKey.json not found!")
-        log("")
-        log("To fix this:")
-        log("1. Go to Firebase Console -> Project Settings -> Service Accounts")
-        log("2. Click 'Generate new private key'")
-        log(f"3. Save as '{SERVICE_ACCOUNT_KEY}' in this folder")
         sys.exit(1)
     
     try:
         cred = credentials.Certificate(str(key_path))
         firebase_admin.initialize_app(cred, {'databaseURL': DATABASE_URL})
-        log("[OK] Firebase initialized successfully")
+        log("[OK] Firebase initialized")
         
         # Initialize thresholds if not exists
         thresholds_ref = db.reference('settings/thresholds')
-        existing = thresholds_ref.get()
-        if not existing:
+        if not thresholds_ref.get():
             thresholds_ref.set({'warning': 8.0, 'critical': 18.0})
         
-        return {
-            'sensors': db.reference('sensors'),
-            'history': db.reference('history'),
-            'alerts': db.reference('alerts'),
-            'thresholds': thresholds_ref
-        }
+        return db.reference('sensors')
     except Exception as e:
-        log(f"[ERROR] Firebase initialization failed: {e}")
+        log(f"[ERROR] Firebase failed: {e}")
         sys.exit(1)
 
-def generate_sensor_data(base_time):
-    """Generate simulated sensor data with slight variations."""
+def generate_sensor_data(elapsed):
+    """Generate smooth, realistic sensor data."""
     data = {}
     
     for i, room in enumerate(ROOMS):
-        phase = base_time + (i * 0.5)
+        # Each room has slightly different phase
+        phase = elapsed + (i * 0.3)
         
-        # Base tilt angles (simulating building sway)
-        base_x = 5.0 * math.sin(phase * 0.3)  # Slightly larger to trigger alerts
-        base_y = 4.0 * math.cos(phase * 0.25)
+        # Gentle sine wave motion (realistic building sway)
+        base_x = 3.0 * math.sin(phase * 0.2)
+        base_y = 2.5 * math.cos(phase * 0.15)
         
-        # Add room-specific variation
-        variation_x = random.uniform(-1.0, 1.0)
-        variation_y = random.uniform(-1.0, 1.0)
+        # Small random noise
+        noise_x = random.uniform(-0.3, 0.3)
+        noise_y = random.uniform(-0.3, 0.3)
         
-        # Occasionally spike to trigger alerts (every ~30 seconds for one room)
-        if i == int(base_time / 3) % 6 and int(base_time) % 30 < 5:
-            base_x += random.uniform(8, 15)
+        # Occasional larger tilt (simulates wind gust)
+        if random.random() < 0.02:  # 2% chance
+            base_x += random.uniform(-5, 5)
+            base_y += random.uniform(-5, 5)
         
         data[room] = {
-            'x': round(base_x + variation_x + (i * 0.3), 1),
-            'y': round(base_y + variation_y - (i * 0.2), 1),
-            'z': round(random.uniform(-1, 1), 1)
+            'x': round(base_x + noise_x, 1),
+            'y': round(base_y + noise_y, 1)
         }
     
     return data
 
 def main():
-    log("=" * 50)
-    log("  Building Tilt Monitor - Firebase Test")
-    log("  (Simulated Sensor Data with History & Alerts)")
-    log("=" * 50)
-    log("")
+    log("=" * 45)
+    log("  Building Tilt Monitor - Test Mode")
+    log("=" * 45)
     
-    # Initialize Firebase
-    refs = init_firebase()
-    sensors_ref = refs['sensors']
-    history_ref = refs['history']
-    alerts_ref = refs['alerts']
-    
-    # History buffers
-    history_buffer = {room: deque(maxlen=HISTORY_MAX_POINTS) for room in ROOMS}
-    last_alert_state = {}
-    thresholds = {'warning': 8.0, 'critical': 18.0}
+    sensors_ref = init_firebase()
     
     log("")
-    log("[LIVE] Sending simulated sensor data to Firebase...")
-    log("       History & alerts enabled!")
-    log("       Open your React Native app to see live updates!")
-    log("")
-    log("Press Ctrl+C to stop")
-    log("=" * 50)
+    log("[LIVE] Sending data to Firebase...")
+    log("       Press Ctrl+C to stop")
     log("")
     
     update_count = 0
@@ -127,59 +97,21 @@ def main():
             elapsed = time.time() - start_time
             data = generate_sensor_data(elapsed)
             
-            # Push current readings
+            # Send to Firebase (fast - just current readings)
             sensors_ref.set(data)
             update_count += 1
             
-            # Check alerts
-            current_time = datetime.now().isoformat()
-            for room_id, values in data.items():
-                severity = max(abs(values['x']), abs(values['y']))
-                
-                if severity >= thresholds['critical']:
-                    level = 'critical'
-                elif severity >= thresholds['warning']:
-                    level = 'warning'
-                else:
-                    level = 'stable'
-                
-                last_level = last_alert_state.get(room_id, 'stable')
-                if level != last_level and level != 'stable':
-                    alert = {
-                        'room': room_id,
-                        'level': level,
-                        'severity': round(severity, 1),
-                        'x': values['x'],
-                        'y': values['y'],
-                        'timestamp': current_time
-                    }
-                    alerts_ref.push(alert)
-                    log(f"[ALERT] {room_id}: {level.upper()} - {severity:.1f} degrees")
-                
-                last_alert_state[room_id] = level
+            # Log every 20 updates (~2 seconds)
+            if update_count % 20 == 0:
+                ts = datetime.now().strftime("%H:%M:%S")
+                r1 = data['room-1']
+                log(f"[{ts}] #{update_count} | x={r1['x']:+.1f}° y={r1['y']:+.1f}°")
             
-            # Save history periodically
-            if update_count % HISTORY_SAVE_INTERVAL == 0:
-                time_str = datetime.now().strftime("%H:%M:%S")
-                history_data = {}
-                for room_id, values in data.items():
-                    point = {'t': time_str, 'x': values['x'], 'y': values['y']}
-                    history_buffer[room_id].append(point)
-                    history_data[room_id] = list(history_buffer[room_id])
-                history_ref.set(history_data)
-            
-            # Log every 10 updates
-            if update_count % 10 == 0:
-                timestamp = datetime.now().strftime("%H:%M:%S")
-                sample = data['room-1']
-                log(f"[FIREBASE] [{timestamp}] Update #{update_count} | Room-1: x={sample['x']:+.1f} y={sample['y']:+.1f}")
-            
+            # 10Hz update rate
             time.sleep(0.1)
             
     except KeyboardInterrupt:
-        log("")
-        log(f"[STOPPED] After {update_count} updates")
-        log("")
+        log(f"\n[STOPPED] {update_count} updates sent")
 
 if __name__ == "__main__":
     main()

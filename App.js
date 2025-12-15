@@ -2,20 +2,28 @@ import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
-  Dimensions,
+  Platform,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
   View,
-  Vibration,
+  useWindowDimensions,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { database } from './firebaseConfig';
-import { ref, onValue, off, limitToLast, query } from 'firebase/database';
-import { LineChart } from 'react-native-chart-kit';
+import { ref, onValue, off, limitToLast, query, set, get } from 'firebase/database';
 
-const AXES = ['x', 'y', 'z'];
+// Chart import - wrap in try-catch for web compatibility
+let LineChart = null;
+try {
+  const ChartKit = require('react-native-chart-kit');
+  LineChart = ChartKit.LineChart;
+} catch (e) {
+  // Chart not available on web
+}
+
+const AXES = ['x', 'y'];  // 2D only - no Z axis needed for building tilt
 const TILT_LIMIT = 30;
 const SEVERITY_STATES = [
   {
@@ -58,13 +66,14 @@ const FLOORS_RENDER = [
 const createInitialState = () => {
   const state = {};
   ROOMS.forEach((room) => {
-    state[room.id] = { x: 0, y: 0, z: 0 };
+    state[room.id] = { x: 0, y: 0 };
   });
   return state;
 };
 
 const getTiltState = (tilt) => {
-  const severity = Math.max(Math.abs(tilt.x), Math.abs(tilt.y));
+  if (!tilt) tilt = { x: 0, y: 0, z: 0 };
+  const severity = Math.max(Math.abs(tilt.x || 0), Math.abs(tilt.y || 0));
   const state =
     SEVERITY_STATES.find((entry) => severity < entry.max) ||
     SEVERITY_STATES[SEVERITY_STATES.length - 1];
@@ -83,9 +92,8 @@ const getWindowColor = (state) => {
   }
 };
 
-const screenWidth = Dimensions.get('window').width;
-
 export default function App() {
+  const { width: screenWidth } = useWindowDimensions();
   const initialStateRef = useRef(createInitialState());
   const [roomTilts, setRoomTilts] = useState(initialStateRef.current);
   const [selectedRoomId, setSelectedRoomId] = useState(ROOMS[0].id);
@@ -104,6 +112,12 @@ export default function App() {
   
   // Thresholds
   const [thresholds, setThresholds] = useState({ warning: 8, critical: 18 });
+  
+  // Calibration - stores offset values for each room
+  const [calibration, setCalibration] = useState({});
+  const [isCalibrating, setIsCalibrating] = useState(false);
+  const [rawTilts, setRawTilts] = useState({}); // Store raw values before calibration
+  const [lastCalibrated, setLastCalibrated] = useState(null);
 
   // Connect to Firebase
   useEffect(() => {
@@ -116,12 +130,36 @@ export default function App() {
     const historyRef = ref(database, 'history');
     const alertsRef = query(ref(database, 'alerts'), limitToLast(10));
     const thresholdsRef = ref(database, 'settings/thresholds');
+    const calibrationRef = ref(database, 'settings/calibration');
+
+    // Listen to calibration data first
+    const unsubCalibration = onValue(calibrationRef, (snapshot) => {
+      const data = snapshot.val();
+      if (data) {
+        setCalibration(data.offsets || {});
+        setLastCalibrated(data.timestamp || null);
+      }
+    });
 
     // Listen to sensor data
     const unsubSensors = onValue(sensorRef, (snapshot) => {
       const data = snapshot.val();
       if (data) {
-        setRoomTilts(prev => ({ ...prev, ...data }));
+        // Store raw values
+        setRawTilts(data);
+        
+        // Apply calibration offsets
+        const calibratedData = {};
+        Object.keys(data).forEach(roomId => {
+          const raw = data[roomId] || { x: 0, y: 0 };
+          const offset = calibration[roomId] || { x: 0, y: 0 };
+          calibratedData[roomId] = {
+            x: (raw.x || 0) - (offset.x || 0),
+            y: (raw.y || 0) - (offset.y || 0),
+          };
+        });
+        
+        setRoomTilts(prev => ({ ...prev, ...calibratedData }));
         setIsConnected(true);
         setLastUpdate(new Date().toLocaleTimeString());
         setFirebaseError(null);
@@ -148,14 +186,6 @@ export default function App() {
           ...value
         })).reverse();
         
-        // Check for new critical alerts
-        if (alertList.length > 0 && alertList[0].level === 'critical') {
-          const lastAlert = alerts[0];
-          if (!lastAlert || lastAlert.id !== alertList[0].id) {
-            Vibration.vibrate([0, 200, 100, 200]);
-          }
-        }
-        
         setAlerts(alertList);
       }
     });
@@ -173,66 +203,88 @@ export default function App() {
       off(historyRef);
       off(alertsRef);
       off(thresholdsRef);
+      off(calibrationRef);
     };
-  }, []);
+  }, [calibration]);
 
-  const windowAnimatedTilts = useRef(
-    ROOMS.reduce((acc, room) => {
-      acc[room.id] = AXES.reduce((axisAcc, axis) => {
-        axisAcc[axis] = new Animated.Value(
-          initialStateRef.current[room.id][axis]
-        );
-        return axisAcc;
-      }, {});
-      return acc;
-    }, {})
-  ).current;
+  // Handle calibration - sets current readings as the baseline (zero point)
+  const handleCalibrate = async () => {
+    if (!database || Object.keys(rawTilts).length === 0) {
+      return;
+    }
+    
+    setIsCalibrating(true);
+    
+    try {
+      // Use current raw readings as the new offsets
+      const newOffsets = {};
+      ROOMS.forEach(room => {
+        const raw = rawTilts[room.id] || { x: 0, y: 0 };
+        newOffsets[room.id] = {
+          x: raw.x || 0,
+          y: raw.y || 0,
+        };
+      });
+      
+      // Save to Firebase
+      const calibrationRef = ref(database, 'settings/calibration');
+      await set(calibrationRef, {
+        offsets: newOffsets,
+        timestamp: new Date().toISOString(),
+      });
+      
+      setCalibration(newOffsets);
+      setLastCalibrated(new Date().toISOString());
+    } catch (error) {
+      console.error('Calibration failed:', error);
+    } finally {
+      setIsCalibrating(false);
+    }
+  };
 
-  const buildingAnimatedTilt = useRef(
-    AXES.reduce(
-      (acc, axis) => ({
-        ...acc,
-        [axis]: new Animated.Value(initialStateRef.current[ROOMS[0].id][axis]),
-      }),
-      {}
-    )
-  ).current;
+  // Reset calibration to defaults
+  const handleResetCalibration = async () => {
+    if (!database) return;
+    
+    try {
+      const calibrationRef = ref(database, 'settings/calibration');
+      await set(calibrationRef, {
+        offsets: {},
+        timestamp: null,
+      });
+      setCalibration({});
+      setLastCalibrated(null);
+    } catch (error) {
+      console.error('Reset calibration failed:', error);
+    }
+  };
 
-  const currentTilt = roomTilts[selectedRoomId];
+  const buildingAnimatedTilt = useRef({
+    x: new Animated.Value(0),
+    y: new Animated.Value(0),
+  }).current;
+
+  const currentTilt = roomTilts[selectedRoomId] || { x: 0, y: 0 };
   const currentHistory = historyData[selectedRoomId] || [];
 
-  // Animate tilts
+  // Animate tilts - use timing for smoother web performance
   useEffect(() => {
+    // Calculate average tilt for building
+    const averages = { x: 0, y: 0 };
     ROOMS.forEach((room) => {
-      AXES.forEach((axis) => {
-        Animated.spring(windowAnimatedTilts[room.id][axis], {
-          toValue: roomTilts[room.id][axis],
-          damping: 12,
-          stiffness: 120,
-          mass: 0.8,
-          useNativeDriver: true,
-        }).start();
-      });
+      const roomData = roomTilts[room.id] || { x: 0, y: 0 };
+      averages.x += roomData.x || 0;
+      averages.y += roomData.y || 0;
     });
+    averages.x /= ROOMS.length;
+    averages.y /= ROOMS.length;
 
-    const averages = AXES.reduce(
-      (acc, axis) => {
-        const total = ROOMS.reduce(
-          (sum, room) => sum + roomTilts[room.id][axis],
-          0
-        );
-        return { ...acc, [axis]: total / ROOMS.length };
-      },
-      { x: 0, y: 0, z: 0 }
-    );
-
+    // Animate building tilt smoothly
     AXES.forEach((axis) => {
-      Animated.spring(buildingAnimatedTilt[axis], {
+      Animated.timing(buildingAnimatedTilt[axis], {
         toValue: averages[axis],
-        damping: 12,
-        stiffness: 120,
-        mass: 0.8,
-        useNativeDriver: true,
+        duration: 150,
+        useNativeDriver: Platform.OS !== 'web',
       }).start();
     });
   }, [roomTilts]);
@@ -253,15 +305,9 @@ export default function App() {
             outputRange: [`-${TILT_LIMIT}deg`, `${TILT_LIMIT}deg`],
           }),
         },
-        {
-          rotateZ: buildingAnimatedTilt.z.interpolate({
-            inputRange: [-TILT_LIMIT, TILT_LIMIT],
-            outputRange: [`-${TILT_LIMIT}deg`, `${TILT_LIMIT}deg`],
-          }),
-        },
       ],
     }),
-    [buildingAnimatedTilt.x, buildingAnimatedTilt.y, buildingAnimatedTilt.z]
+    [buildingAnimatedTilt.x, buildingAnimatedTilt.y]
   );
 
   const { label: status, color: statusColor } = getTiltState(currentTilt);
@@ -385,18 +431,11 @@ export default function App() {
                   <View key={`floor-${idx}`} style={styles.floorRow}>
                     {floor.map((room) => {
                       const isSelected = room.id === selectedRoomId;
-                      const roomState = getTiltState(roomTilts[room.id]);
+                      const roomData = roomTilts[room.id] || { x: 0, y: 0, z: 0 };
+                      const roomState = getTiltState(roomData);
                       const windowColor = getWindowColor(roomState);
-                      const windowTiltStyle = {
-                        transform: [
-                          {
-                            rotateZ: windowAnimatedTilts[room.id].z.interpolate({
-                              inputRange: [-TILT_LIMIT, TILT_LIMIT],
-                              outputRange: [`-${TILT_LIMIT}deg`, `${TILT_LIMIT}deg`],
-                            }),
-                          },
-                        ],
-                      };
+                      // No individual window rotation needed for 2D tilt
+                      const windowTiltStyle = {};
                       return (
                         <Pressable
                           key={room.id}
@@ -420,7 +459,7 @@ export default function App() {
                               {room.label}
                             </Text>
                             <Text style={styles.windowSeverity}>
-                              {roomState.severity.toFixed(1)}°
+                              {(roomState.severity || 0).toFixed(1)}°
                             </Text>
                           </Animated.View>
                         </Pressable>
@@ -459,10 +498,10 @@ export default function App() {
                 </Text>
                 <Text style={[
                   styles.readoutValue,
-                  Math.abs(currentTilt[axis]) >= thresholds.critical && styles.readoutCritical,
-                  Math.abs(currentTilt[axis]) >= thresholds.warning && Math.abs(currentTilt[axis]) < thresholds.critical && styles.readoutWarning,
+                  Math.abs(currentTilt[axis] || 0) >= thresholds.critical && styles.readoutCritical,
+                  Math.abs(currentTilt[axis] || 0) >= thresholds.warning && Math.abs(currentTilt[axis] || 0) < thresholds.critical && styles.readoutWarning,
                 ]}>
-                  {currentTilt[axis].toFixed(1)}°
+                  {(currentTilt[axis] || 0).toFixed(1)}°
                 </Text>
               </View>
             ))}
@@ -480,14 +519,51 @@ export default function App() {
             </View>
           </View>
 
+          {/* Calibration Card */}
+          <View style={styles.calibrationCard}>
+            <View style={styles.calibrationHeader}>
+              <Text style={styles.calibrationTitle}>Calibration</Text>
+              {lastCalibrated && (
+                <Text style={styles.calibrationDate}>
+                  Last: {new Date(lastCalibrated).toLocaleDateString()}
+                </Text>
+              )}
+            </View>
+            <Text style={styles.calibrationHint}>
+              Position sensors at the desired baseline, then tap calibrate to set current readings as 0°.
+            </Text>
+            <View style={styles.calibrationButtons}>
+              <Pressable
+                style={[
+                  styles.calibrateButton,
+                  isCalibrating && styles.calibrateButtonDisabled
+                ]}
+                onPress={handleCalibrate}
+                disabled={isCalibrating || !isConnected}
+              >
+                <Text style={styles.calibrateButtonText}>
+                  {isCalibrating ? 'Calibrating...' : '⚖️ Calibrate Now'}
+                </Text>
+              </Pressable>
+              {lastCalibrated && (
+                <Pressable
+                  style={styles.resetButton}
+                  onPress={handleResetCalibration}
+                >
+                  <Text style={styles.resetButtonText}>Reset</Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+
           {/* History Chart */}
-          {chartData && (
+          {chartData && LineChart && Platform.OS !== 'web' ? (
             <View style={styles.chartCard}>
               <Text style={styles.chartTitle}>Tilt History</Text>
               <LineChart
                 data={chartData}
-                width={screenWidth - 60}
-                height={180}
+                width={screenWidth - 80}
+                height={160}
                 yAxisSuffix="°"
                 yAxisInterval={1}
                 chartConfig={{
@@ -527,7 +603,21 @@ export default function App() {
                 </View>
               </View>
             </View>
-          )}
+          ) : currentHistory.length > 0 ? (
+            <View style={styles.chartCard}>
+              <Text style={styles.chartTitle}>Tilt History</Text>
+              <View style={styles.webChartFallback}>
+                <Text style={styles.webChartText}>Latest readings:</Text>
+                {currentHistory.slice(-5).map((point, idx) => (
+                  <View key={idx} style={styles.webChartRow}>
+                    <Text style={styles.webChartTime}>{point.t}</Text>
+                    <Text style={styles.webChartValue}>X: {point.x}°</Text>
+                    <Text style={styles.webChartValue}>Y: {point.y}°</Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+          ) : null}
 
           {/* Status Legend */}
           <View style={styles.legendCard}>
@@ -535,24 +625,18 @@ export default function App() {
             <View style={styles.legendRow}>
               <View style={styles.legendItem}>
                 <View style={[styles.legendColor, { backgroundColor: '#60A5FA' }]} />
-                <View>
-                  <Text style={styles.legendLabel}>Stable</Text>
-                  <Text style={styles.legendRange}>&lt; {thresholds.warning}°</Text>
-                </View>
+                <Text style={styles.legendLabel}>Stable</Text>
+                <Text style={styles.legendRange}>&lt; {thresholds.warning}°</Text>
               </View>
               <View style={styles.legendItem}>
                 <View style={[styles.legendColor, { backgroundColor: '#f59e0b' }]} />
-                <View>
-                  <Text style={styles.legendLabel}>Warning</Text>
-                  <Text style={styles.legendRange}>{thresholds.warning}° - {thresholds.critical}°</Text>
-                </View>
+                <Text style={styles.legendLabel}>Warning</Text>
+                <Text style={styles.legendRange}>{thresholds.warning}-{thresholds.critical}°</Text>
               </View>
               <View style={styles.legendItem}>
                 <View style={[styles.legendColor, { backgroundColor: '#ef4444' }]} />
-                <View>
-                  <Text style={styles.legendLabel}>Critical</Text>
-                  <Text style={styles.legendRange}>≥ {thresholds.critical}°</Text>
-                </View>
+                <Text style={styles.legendLabel}>Critical</Text>
+                <Text style={styles.legendRange}>≥ {thresholds.critical}°</Text>
               </View>
             </View>
             <Text style={styles.legendHint}>Tap a room on the building to view details</Text>
@@ -569,18 +653,20 @@ const styles = StyleSheet.create({
     backgroundColor: '#f5f6fb',
   },
   scrollContent: {
-    padding: 20,
+    paddingHorizontal: 16,
+    paddingVertical: 16,
     paddingBottom: 40,
   },
   header: {
-    paddingHorizontal: 20,
-    paddingTop: 10,
-    paddingBottom: 10,
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    paddingBottom: 8,
   },
   title: {
-    fontSize: 24,
+    fontSize: 20,
     fontWeight: '700',
     color: '#0e172c',
+    flex: 1,
   },
   subtitle: {
     fontSize: 13,
@@ -595,7 +681,6 @@ const styles = StyleSheet.create({
   headerRight: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
   },
   alertBadge: {
     backgroundColor: '#fef2f2',
@@ -604,6 +689,7 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     borderWidth: 1,
     borderColor: '#fecaca',
+    marginRight: 8,
   },
   alertBadgeText: {
     fontSize: 12,
@@ -636,10 +722,10 @@ const styles = StyleSheet.create({
   },
   alertPanel: {
     backgroundColor: '#fff',
-    marginHorizontal: 20,
+    marginHorizontal: 16,
     marginBottom: 10,
     borderRadius: 16,
-    padding: 16,
+    padding: 14,
     shadowColor: '#000',
     shadowOpacity: 0.1,
     shadowRadius: 10,
@@ -671,7 +757,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     borderRadius: 8,
     marginBottom: 6,
-    gap: 12,
   },
   alertCritical: {
     backgroundColor: '#fef2f2',
@@ -683,12 +768,14 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     width: 80,
+    marginRight: 8,
   },
   alertRoom: {
     fontSize: 13,
     fontWeight: '600',
     color: '#0e172c',
     flex: 1,
+    marginRight: 8,
   },
   alertValue: {
     fontSize: 14,
@@ -701,7 +788,7 @@ const styles = StyleSheet.create({
   },
   scene: {
     width: '100%',
-    height: 340,
+    height: 320,
     position: 'relative',
     justifyContent: 'flex-end',
     alignItems: 'center',
@@ -737,7 +824,7 @@ const styles = StyleSheet.create({
     opacity: 0.4,
   },
   buildingWrapper: {
-    width: 180,
+    width: 200,
     alignItems: 'center',
     elevation: 12,
     shadowColor: '#000',
@@ -747,7 +834,7 @@ const styles = StyleSheet.create({
     zIndex: 10,
   },
   roof: {
-    width: 200,
+    width: 210,
     height: 18,
     backgroundColor: '#C2410C',
     borderRadius: 4,
@@ -757,12 +844,12 @@ const styles = StyleSheet.create({
     zIndex: 20,
   },
   buildingBody: {
-    width: 170,
+    width: 180,
     backgroundColor: '#FCD34D',
     borderWidth: 3,
     borderColor: '#1A202C',
-    paddingVertical: 14,
-    paddingHorizontal: 10,
+    paddingVertical: 12,
+    paddingHorizontal: 12,
     alignItems: 'center',
     zIndex: 10,
   },
@@ -770,15 +857,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     width: '100%',
-    marginBottom: 14,
-    gap: 10,
+    marginBottom: 12,
   },
   windowContainer: {
-    width: 55,
-    height: 55,
+    width: 65,
+    height: 58,
     backgroundColor: '#1A202C',
     padding: 3,
-    borderRadius: 3,
+    borderRadius: 4,
   },
   windowSelected: {
     borderWidth: 2,
@@ -811,21 +897,25 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   roomTextLabel: {
-    fontSize: 7,
-    fontWeight: 'bold',
-    color: 'rgba(255,255,255,0.9)',
-    textAlign: 'center',
-    zIndex: 2,
-  },
-  windowSeverity: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: '#fff',
+    fontSize: 8,
+    fontWeight: '700',
+    color: 'rgba(255,255,255,0.95)',
     textAlign: 'center',
     zIndex: 2,
     textShadowColor: 'rgba(0,0,0,0.3)',
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 2,
+  },
+  windowSeverity: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#fff',
+    textAlign: 'center',
+    zIndex: 2,
+    marginTop: 2,
+    textShadowColor: 'rgba(0,0,0,0.4)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
   },
   windowGlare: {
     position: 'absolute',
@@ -867,7 +957,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#FCD34D',
   },
   base: {
-    width: 200,
+    width: 210,
     height: 12,
     backgroundColor: '#4A2511',
     borderRadius: 4,
@@ -913,12 +1003,13 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   controlsContainer: {
-    gap: 16,
+    marginTop: 0,
   },
   readoutCard: {
     backgroundColor: '#fff',
     borderRadius: 20,
     padding: 20,
+    marginBottom: 16,
     shadowColor: '#000',
     shadowOpacity: 0.05,
     shadowRadius: 10,
@@ -965,22 +1056,90 @@ const styles = StyleSheet.create({
   thresholdItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
   },
   thresholdDot: {
     width: 10,
     height: 10,
     borderRadius: 5,
+    marginRight: 6,
   },
   thresholdText: {
     fontSize: 12,
     color: '#64748b',
     fontWeight: '500',
   },
+  calibrationCard: {
+    backgroundColor: '#fff',
+    borderRadius: 20,
+    padding: 20,
+    marginBottom: 16,
+    shadowColor: '#000',
+    shadowOpacity: 0.05,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 2,
+  },
+  calibrationHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  calibrationTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#0e172c',
+  },
+  calibrationDate: {
+    fontSize: 11,
+    color: '#22c55e',
+    fontWeight: '600',
+  },
+  calibrationHint: {
+    fontSize: 12,
+    color: '#64748b',
+    marginBottom: 14,
+    lineHeight: 18,
+  },
+  calibrationButtons: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  calibrateButton: {
+    flex: 1,
+    backgroundColor: '#3b82f6',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    alignItems: 'center',
+    marginRight: 10,
+  },
+  calibrateButtonDisabled: {
+    backgroundColor: '#94a3b8',
+  },
+  calibrateButtonText: {
+    color: '#fff',
+    fontWeight: '700',
+    fontSize: 14,
+  },
+  resetButton: {
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    backgroundColor: '#f1f5f9',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  resetButtonText: {
+    color: '#64748b',
+    fontWeight: '600',
+    fontSize: 14,
+  },
   chartCard: {
     backgroundColor: '#fff',
     borderRadius: 20,
     padding: 20,
+    marginBottom: 16,
     shadowColor: '#000',
     shadowOpacity: 0.05,
     shadowRadius: 10,
@@ -1000,23 +1159,50 @@ const styles = StyleSheet.create({
   chartLegend: {
     flexDirection: 'row',
     justifyContent: 'center',
-    gap: 24,
     marginTop: 12,
   },
   chartLegendItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    marginHorizontal: 12,
   },
   chartLegendDot: {
     width: 10,
     height: 10,
     borderRadius: 5,
+    marginRight: 6,
   },
   chartLegendText: {
     fontSize: 12,
     color: '#64748b',
     fontWeight: '500',
+  },
+  webChartFallback: {
+    padding: 10,
+  },
+  webChartText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#64748b',
+    marginBottom: 10,
+  },
+  webChartRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: '#e2e8f0',
+  },
+  webChartTime: {
+    fontSize: 12,
+    color: '#94a3b8',
+    width: 60,
+  },
+  webChartValue: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#0e172c',
+    width: 70,
   },
   legendCard: {
     backgroundColor: '#fff',
@@ -1037,29 +1223,30 @@ const styles = StyleSheet.create({
   legendRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    gap: 8,
   },
   legendItem: {
-    flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
     flex: 1,
+    paddingHorizontal: 4,
   },
   legendColor: {
-    width: 24,
-    height: 24,
+    width: 28,
+    height: 28,
     borderRadius: 6,
     borderWidth: 2,
     borderColor: '#1A202C',
+    marginBottom: 6,
   },
   legendLabel: {
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '700',
     color: '#0e172c',
+    textAlign: 'center',
   },
   legendRange: {
     fontSize: 10,
     color: '#64748b',
+    textAlign: 'center',
   },
   legendHint: {
     fontSize: 12,

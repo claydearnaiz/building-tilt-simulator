@@ -1,28 +1,53 @@
 /**
- * Building Tilt Monitor - Arduino Sensor Code
+ * Building Tilt Monitor - 6 Sensor Production Code
  * 
- * This sketch reads tilt data from 6 MPU6050 sensors connected
- * via a TCA9548A I2C multiplexer and sends JSON data over serial.
+ * Reads tilt data from 6 MPU6050 sensors connected via TCA9548A 
+ * I2C multiplexer and sends JSON data over serial.
  * 
- * Hardware:
+ * Hardware Required:
  * - Arduino Uno/Nano
  * - TCA9548A I2C Multiplexer
  * - 6x MPU6050 Accelerometer/Gyroscope sensors
  * 
- * Wiring:
- * - Arduino A4 (SDA) -> TCA9548A SDA
- * - Arduino A5 (SCL) -> TCA9548A SCL
- * - Arduino 5V -> TCA9548A VIN
- * - Arduino GND -> TCA9548A GND
- * - TCA9548A SD0-SD5 -> MPU6050 SDA pins
- * - TCA9548A SC0-SC5 -> MPU6050 SCL pins
+ * WIRING DIAGRAM:
+ * ═══════════════════════════════════════════════════════════════
+ * 
+ *   ARDUINO                    TCA9548A
+ *   ───────                    ────────
+ *     5V  ─────────────────►  VIN
+ *     GND ─────────────────►  GND
+ *     A4  ─────────────────►  SDA
+ *     A5  ─────────────────►  SCL
+ *                              │
+ *         ┌────────────────────┴────────────────────┐
+ *         │                                         │
+ *         ▼                                         ▼
+ *   ┌──────────┐  ┌──────────┐  ...          ┌──────────┐
+ *   │ MPU6050  │  │ MPU6050  │               │ MPU6050  │
+ *   │ Sensor 1 │  │ Sensor 2 │               │ Sensor 6 │
+ *   │ (Lobby)  │  │(Security)│               │ (Maint)  │
+ *   └──────────┘  └──────────┘               └──────────┘
+ *      CH0           CH1                        CH5
+ * 
+ *   Each MPU6050 connects to TCA9548A:
+ *   - SD0/SC0 → MPU6050 #1 SDA/SCL (Channel 0)
+ *   - SD1/SC1 → MPU6050 #2 SDA/SCL (Channel 1)
+ *   - SD2/SC2 → MPU6050 #3 SDA/SCL (Channel 2)
+ *   - SD3/SC3 → MPU6050 #4 SDA/SCL (Channel 3)
+ *   - SD4/SC4 → MPU6050 #5 SDA/SCL (Channel 4)
+ *   - SD5/SC5 → MPU6050 #6 SDA/SCL (Channel 5)
+ * 
+ *   Each MPU6050 also needs:
+ *   - VCC → 3.3V (from TCA9548A or separate supply)
+ *   - GND → GND
+ * 
+ * ═══════════════════════════════════════════════════════════════
  * 
  * Libraries Required:
  * - Wire (built-in)
  * - MPU6050 by Electronic Cats
  * 
  * Author: Building Tilt Monitor Project
- * License: MIT
  */
 
 #include <Wire.h>
@@ -37,17 +62,17 @@
 
 MPU6050 mpu;
 
-// Room IDs matching the mobile app
+// Room IDs matching the mobile app (Channel 0-5)
 const char* roomIds[] = {
-  "room-1",  // Lobby
-  "room-2",  // Security
-  "room-3",  // Office A
-  "room-4",  // Office B
-  "room-5",  // Server Room
-  "room-6"   // Maintenance
+  "room-1",  // Channel 0 - Lobby (Floor 1, Left)
+  "room-2",  // Channel 1 - Security (Floor 1, Right)
+  "room-3",  // Channel 2 - Office A (Floor 2, Left)
+  "room-4",  // Channel 3 - Office B (Floor 2, Right)
+  "room-5",  // Channel 4 - Server Room (Floor 3, Left)
+  "room-6"   // Channel 5 - Maintenance (Floor 3, Right)
 };
 
-// Track sensor status
+// Track sensor connection status
 bool sensorStatus[NUM_SENSORS] = {false};
 
 /**
@@ -58,13 +83,17 @@ void tcaSelect(uint8_t channel) {
   Wire.beginTransmission(TCA9548A_ADDR);
   Wire.write(1 << channel);
   Wire.endTransmission();
+  delayMicroseconds(200);  // Small delay for channel switch
 }
 
 /**
  * Initialize all sensors and check connections
  */
 void initializeSensors() {
-  Serial.println("Initializing sensors...");
+  Serial.println("Scanning for sensors...");
+  Serial.println("");
+  
+  int connectedCount = 0;
   
   for (uint8_t i = 0; i < NUM_SENSORS; i++) {
     tcaSelect(i);
@@ -73,37 +102,41 @@ void initializeSensors() {
     mpu.initialize();
     sensorStatus[i] = mpu.testConnection();
     
+    Serial.print("  Channel ");
+    Serial.print(i);
+    Serial.print(" (");
+    Serial.print(roomIds[i]);
+    Serial.print("): ");
+    
     if (sensorStatus[i]) {
-      Serial.print("  Sensor ");
-      Serial.print(i + 1);
-      Serial.print(" (");
-      Serial.print(roomIds[i]);
-      Serial.println("): OK");
+      Serial.println("OK");
+      connectedCount++;
     } else {
-      Serial.print("  Sensor ");
-      Serial.print(i + 1);
-      Serial.print(" (");
-      Serial.print(roomIds[i]);
-      Serial.println("): NOT FOUND");
+      Serial.println("NOT FOUND");
     }
   }
   
-  Serial.println("Initialization complete.\n");
+  Serial.println("");
+  Serial.print("Sensors found: ");
+  Serial.print(connectedCount);
+  Serial.print("/");
+  Serial.println(NUM_SENSORS);
+  Serial.println("");
 }
 
 /**
- * Read tilt angles from a single MPU6050
- * Returns tilt in degrees for X, Y, Z axes
+ * Read tilt angles from current MPU6050
+ * Only returns X and Y (2D tilt - pitch and roll)
  */
-void readTiltAngles(float &tiltX, float &tiltY, float &tiltZ) {
+void readTiltAngles(float &tiltX, float &tiltY) {
   int16_t ax, ay, az, gx, gy, gz;
   mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
   
   // Convert accelerometer data to tilt angles (degrees)
-  // Using complementary filter for stability
+  // X = pitch (forward/backward tilt)
+  // Y = roll (left/right tilt)
   tiltX = atan2(ay, sqrt((long)ax * ax + (long)az * az)) * 180.0 / PI;
   tiltY = atan2(-ax, sqrt((long)ay * ay + (long)az * az)) * 180.0 / PI;
-  tiltZ = atan2(az, sqrt((long)ax * ax + (long)ay * ay)) * 180.0 / PI;
 }
 
 /**
@@ -115,21 +148,19 @@ void sendSensorData() {
   for (uint8_t i = 0; i < NUM_SENSORS; i++) {
     tcaSelect(i);
     
-    float tiltX = 0, tiltY = 0, tiltZ = 0;
+    float tiltX = 0, tiltY = 0;
     
     if (sensorStatus[i]) {
-      readTiltAngles(tiltX, tiltY, tiltZ);
+      readTiltAngles(tiltX, tiltY);
     }
     
-    // Print JSON for this room
+    // Print JSON for this room (only X and Y - 2D)
     Serial.print("\"");
     Serial.print(roomIds[i]);
     Serial.print("\":{\"x\":");
     Serial.print(tiltX, 1);
     Serial.print(",\"y\":");
     Serial.print(tiltY, 1);
-    Serial.print(",\"z\":");
-    Serial.print(tiltZ, 1);
     Serial.print("}");
     
     // Add comma between objects (but not after the last one)
@@ -144,14 +175,14 @@ void sendSensorData() {
 void setup() {
   // Initialize serial communication
   Serial.begin(BAUD_RATE);
-  while (!Serial) {
-    ; // Wait for serial port to connect
-  }
+  delay(500);  // Wait for serial
   
-  Serial.println("\n================================");
+  Serial.println("");
+  Serial.println("================================");
   Serial.println("  Building Tilt Monitor");
-  Serial.println("  Arduino Sensor Module");
-  Serial.println("================================\n");
+  Serial.println("  6-Sensor Production Mode");
+  Serial.println("================================");
+  Serial.println("");
   
   // Initialize I2C
   Wire.begin();
@@ -160,7 +191,8 @@ void setup() {
   // Initialize all sensors
   initializeSensors();
   
-  Serial.println("Starting data transmission...\n");
+  Serial.println("Starting data transmission...");
+  Serial.println("");
 }
 
 void loop() {
@@ -170,4 +202,3 @@ void loop() {
   // Wait for next update interval
   delay(UPDATE_INTERVAL);
 }
-

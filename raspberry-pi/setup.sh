@@ -52,3 +52,5 @@ echo "3. Run: source venv/bin/activate && python main.py"
 echo ""
 echo "NOTE: Log out and back in for serial permissions to take effect"
 
+
+

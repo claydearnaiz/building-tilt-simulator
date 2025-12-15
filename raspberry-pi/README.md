@@ -127,3 +127,5 @@ sudo usermod -a -G dialout $USER
 | `.env.example` | Environment template |
 | `serviceAccountKey.json` | Firebase credentials (you must create this) |
 
+
+
